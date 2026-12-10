@@ -196,20 +196,36 @@ _ENDED_RE = re.compile(
 )
 _LEAVE_CLICK_JS = r"""
 (() => {
+  const isVis = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
   const sel = 'button[aria-label*="Выйти" i], button[aria-label*="Покинуть" i], ' +
               'button[aria-label*="Завершить" i], button[aria-label*="Leave" i], ' +
               'button[title*="Выйти" i], button[title*="Покинуть" i], [data-test-id*="leave" i], [data-test-id*="hangup" i]';
-  const btn = document.querySelector(sel);
+  const btn = Array.from(document.querySelectorAll(sel)).find(isVis);
   if (btn) btn.click();
 })();
 """
 _ADMISSION_PROBE_JS = r"""
 (() => {
   if (document.documentElement && document.documentElement.getAttribute('data-telemost-in-call') === '1') return true;
-  if (document.querySelector('[data-test-id*="leave" i], [data-test-id*="hangup" i]')) return true;
-  if (document.querySelector('button[aria-label*="Выйти" i], button[aria-label*="Покинуть" i], button[aria-label*="Leave" i]')) return true;
-  if (document.querySelector('button[title*="Выйти" i], button[title*="Покинуть" i]')) return true;
-  return false;
+  const isVis = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const sels = [
+    '[data-test-id*="leave" i], [data-test-id*="hangup" i]',
+    'button[aria-label*="Выйти" i], button[aria-label*="Покинуть" i], button[aria-label*="Leave" i]',
+    'button[title*="Выйти" i], button[title*="Покинуть" i]',
+  ];
+  return sels.some((s) => Array.from(document.querySelectorAll(s)).some(isVis));
 })();
 """
 
@@ -410,6 +426,8 @@ def run_bot() -> int:
         "--autoplay-policy=no-user-gesture-required",
         "--disable-blink-features=AutomationControlled",
     ]
+    if not cfg.headed and os.environ.get("HERMES_TELEMOST_ENABLE_AUDIO_OUTPUT") != "1":
+        chrome_args.append("--disable-audio-output")
     context_args: dict[str, Any] = {
         "viewport": {"width": 1280, "height": 800},
         "user_agent": default_user_agent(),

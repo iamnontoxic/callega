@@ -122,9 +122,11 @@ def _multipart_transcribe_http(
             f"{value}\r\n".encode("utf-8")
         )
 
-    _add_field("model", model or "gigaam-v4")
+    eff_model = model or "gigaam-v4"
+    _add_field("model", eff_model)
     _add_field("response_format", "json")
-    if language:
+    # GigaAM models in Wavo auto-detect RU/EN and return HTTP 400 if 'language' is passed
+    if language and not eff_model.lower().startswith("gigaam"):
         _add_field("language", language)
 
     wav_bytes = wav_path.read_bytes()

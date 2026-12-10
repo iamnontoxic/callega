@@ -219,8 +219,7 @@ _WEBRTC_TEMPLATE = r"""
         '[class*="userName" i], [class*="displayName" i], [class*="Title" i], [class*="name" i]'
       );
       if (nameNode && nameNode.innerText) {
-        const line = cleanName(nameNode.innerText.split('
-')[0]);
+        const line = cleanName(nameNode.innerText.split(/\r?\n/)[0]);
         if (line) return line;
       }
     }
@@ -231,6 +230,7 @@ _WEBRTC_TEMPLATE = r"""
     try {
       const mediaEls = document.querySelectorAll('video, audio');
       mediaEls.forEach((el) => {
+        if (el._hermesInternalSink || (el.hasAttribute && el.hasAttribute('data-hermes-sink'))) return;
         const so = el.srcObject;
         if (so && typeof so.getTracks === 'function') {
           so.getAudioTracks().forEach((t) => attachTrackRecorder(t, so, null, null));
@@ -246,8 +246,7 @@ _WEBRTC_TEMPLATE = r"""
       );
       const now = Date.now();
       speakingEls.forEach((el) => {
-        const nm = extractTileName(el) || cleanName((el.innerText || '').split('
-')[0]);
+        const nm = extractTileName(el) || cleanName((el.innerText || '').split(/\r?\n/)[0]);
         if (nm) state.activeDomSpeakers.push({ name: nm, ts: now });
       });
       if (state.activeDomSpeakers.length > 40) {
@@ -381,30 +380,6 @@ _WEBRTC_TEMPLATE = r"""
       return;
     }
 
-    const ctx = ensureAudioContext();
-    const dedicatedStream = new MediaStream([track]);
-
-    // Attach hidden <audio> element so Chromium's WebRTC NetEq decodes incoming RTP packets
-    const container = ensureSinkContainer();
-    let sinkAudio = null;
-    if (container) {
-      sinkAudio = document.createElement('audio');
-      sinkAudio.autoplay = true;
-      sinkAudio.playsInline = true;
-      sinkAudio.muted = true;
-      sinkAudio.srcObject = dedicatedStream;
-      container.appendChild(sinkAudio);
-      sinkAudio.play().catch(() => {});
-    }
-
-    const source = ctx.createMediaStreamSource(dedicatedStream);
-    const processor = ctx.createScriptProcessor(FRAME_SIZE, 1, 1);
-    const zeroGain = ctx.createGain();
-    zeroGain.gain.value = 0;
-    source.connect(processor);
-    processor.connect(zeroGain);
-    zeroGain.connect(ctx.destination);
-
     const rec = {
       track,
       stream: stream || null,
@@ -425,6 +400,35 @@ _WEBRTC_TEMPLATE = r"""
       lastSpeaker: '',
       teardown: null,
     };
+    // Register before setting sinkAudio.srcObject to prevent re-entrant recursion
+    state.capturedTracks.set(track.id, rec);
+
+    const ctx = ensureAudioContext();
+    const dedicatedStream = new MediaStream([track]);
+
+    // Attach hidden <audio> element so Chromium's WebRTC NetEq decodes incoming RTP packets
+    const container = ensureSinkContainer();
+    let sinkAudio = null;
+    if (container) {
+      sinkAudio = document.createElement('audio');
+      sinkAudio._hermesInternalSink = true;
+      sinkAudio.setAttribute('data-hermes-sink', '1');
+      sinkAudio.autoplay = true;
+      sinkAudio.playsInline = true;
+      sinkAudio.muted = true;
+      sinkAudio.srcObject = dedicatedStream;
+      container.appendChild(sinkAudio);
+      sinkAudio.play().catch(() => {});
+    }
+
+    const source = ctx.createMediaStreamSource(dedicatedStream);
+    const processor = ctx.createScriptProcessor(FRAME_SIZE, 1, 1);
+    const zeroGain = ctx.createGain();
+    zeroGain.gain.value = 0;
+    source.connect(processor);
+    processor.connect(zeroGain);
+    zeroGain.connect(ctx.destination);
+    rec._nodes = { source, processor, zeroGain, sinkAudio, dedicatedStream };
 
     function emitUtterance(endMs) {
       if (!rec.active) return;
@@ -536,7 +540,6 @@ _WEBRTC_TEMPLATE = r"""
       if (sinkAudio && sinkAudio.parentNode) sinkAudio.parentNode.removeChild(sinkAudio);
     };
     track.addEventListener('ended', () => rec.teardown());
-    state.capturedTracks.set(track.id, rec);
   }
 
   // 5. Hook RTCPeerConnection
@@ -570,6 +573,7 @@ _WEBRTC_TEMPLATE = r"""
       get: srcObjDesc.get,
       set(val) {
         srcObjDesc.set.call(this, val);
+        if (this && (this._hermesInternalSink || (this.hasAttribute && this.hasAttribute('data-hermes-sink')))) return;
         try {
           if (val && typeof val.getAudioTracks === 'function') {
             ensureAudioContext();

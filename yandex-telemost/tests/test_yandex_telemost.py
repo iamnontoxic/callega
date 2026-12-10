@@ -138,6 +138,7 @@ def test_stt_transcriber_local_openai_http_endpoint(tmp_path: Path):
     assert text == "Проверка раздельной записи спикеров!"
     assert tr.last_backend == "http:gigaam-v4"
     assert b"gigaam-v4" in received["body"]
+    assert b'name="language"' not in received["body"]
     assert b"RIFF" in received["body"]
 
 
@@ -171,6 +172,10 @@ def test_webrtc_init_script_embeds_guest_name_and_hooks():
     assert "__hermesTelemostDrain" in js
     assert "__hermesTelemostFlushAll" in js
     assert "getSynchronizationSources" in js
+    assert "_hermesInternalSink" in js
+    assert "data-hermes-sink" in js
+    # Early registration must precede sinkAudio.srcObject assignment to prevent re-entrancy
+    assert js.index("state.capturedTracks.set(track.id, rec)") < js.index("sinkAudio.srcObject = dedicatedStream")
 
 
 def test_plugin_registration_and_tools_handlers(tmp_path: Path):
