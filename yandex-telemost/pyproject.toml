@@ -1,0 +1,12 @@
+[project]
+name = "hermes-yandex-telemost"
+version = "0.4.1"
+description = "Yandex Telemost bot for Hermes Agent: join, record voices separately per participant, and produce clean dialogue transcripts"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Hermes Team" }]
+requires-python = ">=3.11"
+dependencies = [
+  "playwright==1.64.0; sys_platform != 'android'",
+  "websockets==15.0.1; sys_platform != 'android'",
+]

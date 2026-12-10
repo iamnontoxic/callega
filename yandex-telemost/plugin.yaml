@@ -1,0 +1,39 @@
+name: yandex-telemost
+label: Yandex Telemost
+version: 0.4.1
+manifest_version: 2
+author: Hermes Team
+kind: standalone
+homepage: https://telemost.yandex.ru
+description: >
+  Join a Yandex Telemost meeting (telemost.yandex.ru/j/...), capture and record each participant's
+  WebRTC voice stream separately, transcribe utterances per speaker via GigaAM-v4 / Hermes STT,
+  and produce a clean structured dialogue transcript (transcript.txt + transcript.md + per-speaker WAVs).
+requires_hermes: ">=0.23.3"
+platforms:
+  - linux
+  - macos
+  - windows
+provides_tools:
+  - telemost_join
+  - telemost_leave
+  - telemost_status
+  - telemost_transcript
+provides_hooks:
+  - on_session_finalize
+config_schema:
+  stt_url:
+    type: str
+    default: "http://127.0.0.1:8765/v1/audio/transcriptions"
+    label: Local OpenAI-compatible STT URL
+    description: Local STT endpoint (e.g. GigaAM-v4 / Whisper server). Falls back to Hermes built-in STT when empty or unreachable.
+  stt_model:
+    type: str
+    default: "gigaam-v4"
+    label: STT Model
+    description: Model identifier passed to the local STT endpoint.
+  language:
+    type: str
+    default: "ru"
+    label: Default language
+    description: Language hint for speech recognition (e.g. ru, en).

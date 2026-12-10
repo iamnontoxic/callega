@@ -1,0 +1,619 @@
+"""Browser init-script for per-participant WebRTC audio track interception in Yandex Telemost.
+
+Injected via ``BrowserContext.add_init_script`` BEFORE any page script runs:
+  1. Replaces local ``getUserMedia`` with silent audio + blank disabled video so the bot never
+     emits Chromium's fake 440Hz test beep or green test pattern.
+  2. Passively inspects incoming JSON WebSocket signaling messages to map ``peerId``,
+     ``streamId``, ``trackId``, ``mid``, and RTP ``ssrc`` to participant display names.
+  3. Hooks ``RTCPeerConnection`` (``track`` events & receivers) and ``HTMLMediaElement.srcObject``
+     so every remote audio ``MediaStreamTrack`` is captured on its own isolated 16 kHz WebAudio
+     pipeline.
+  4. Runs per-track RMS energy VAD (with pre-roll ring buffer, natural pause segmentation, and
+     RTP SSRC change splitting for pooled SFU consumer tracks) and queues 16 kHz s16le mono PCM
+     utterances attributed to the exact speaking participant.
+"""
+
+from __future__ import annotations
+
+import json
+
+
+def build_webrtc_init_script(bot_guest_name: str = "Hermes Agent") -> str:
+    """Return the JS init script configured with *bot_guest_name* so self-labels are ignored."""
+    guest_json = json.dumps((bot_guest_name or "Hermes Agent").strip())
+    return _WEBRTC_TEMPLATE.replace("__HERMES_BOT_GUEST_NAME__", guest_json)
+
+
+_WEBRTC_TEMPLATE = r"""
+(() => {
+  if (window.__hermesTelemostInstalled) return;
+  window.__hermesTelemostInstalled = true;
+
+  const BOT_NAME = (__HERMES_BOT_GUEST_NAME__ || 'Hermes Agent').trim().toLowerCase();
+  const SAMPLE_RATE = 16000;
+  const FRAME_SIZE = 4096; // ~256ms at 16kHz
+  const FRAME_MS = (FRAME_SIZE / SAMPLE_RATE) * 1000;
+  const SPEECH_START_RMS = 0.008;
+  const SPEECH_CONT_RMS = 0.0045;
+  const SILENCE_SPLIT_MS = 700;
+  const MAX_UTTERANCE_MS = 18000;
+  const MIN_VOICED_MS = 240;
+  const PREROLL_FRAMES = 2;
+
+  const state = {
+    seq: 0,
+    localTrackIds: new Set(),
+    capturedTracks: new Map(), // track.id -> TrackRecorder
+    utteranceQueue: [],
+    peerNames: new Map(),      // peerId -> name
+    streamNames: new Map(),    // streamId -> name
+    trackNames: new Map(),     // trackId -> name
+    midNames: new Map(),       // mid -> name
+    ssrcNames: new Map(),      // String(ssrc) -> name
+    fallbackOrder: new Map(),  // stable key -> 'Участник N'
+    fallbackCounter: 0,
+    activeDomSpeakers: [],     // [{name, ts}]
+    audioCtx: null,
+    sinkContainer: null,
+  };
+
+  function cleanName(raw) {
+    if (typeof raw !== 'string') return '';
+    const s = raw.replace(/\s+/g, ' ').trim();
+    if (!s || s.length > 80) return '';
+    const low = s.toLowerCase();
+    if (low === BOT_NAME || low === 'вы' || low === 'you' || low.includes('(вы)') || low.includes('(you)')) {
+      return '';
+    }
+    // Ignore generic UI button/status words
+    if (/^(подключиться|микрофон|камера|чат|участники|ещё|еще|настройки|выйти|завершить)$/i.test(s)) {
+      return '';
+    }
+    return s;
+  }
+
+  function stableFallback(key) {
+    const k = String(key || 'unknown');
+    if (!state.fallbackOrder.has(k)) {
+      state.fallbackCounter += 1;
+      state.fallbackOrder.set(k, 'Участник ' + state.fallbackCounter);
+    }
+    return state.fallbackOrder.get(k);
+  }
+
+  // 1. Silent fake getUserMedia so the bot never injects a 440Hz beep or green video
+  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+    const origGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async function(constraints) {
+      try {
+        const wantAudio = !!(constraints && constraints.audio);
+        const wantVideo = !!(constraints && constraints.video);
+        const tracks = [];
+        if (wantAudio) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          const silentCtx = new AC();
+          const dst = silentCtx.createMediaStreamDestination();
+          const osc = silentCtx.createOscillator();
+          const gain = silentCtx.createGain();
+          gain.gain.value = 0;
+          osc.connect(gain);
+          gain.connect(dst);
+          osc.start();
+          for (const t of dst.stream.getAudioTracks()) {
+            t.enabled = false;
+            state.localTrackIds.add(t.id);
+            tracks.push(t);
+          }
+        }
+        if (wantVideo) {
+          const canvas = document.createElement('canvas');
+          canvas.width = 16;
+          canvas.height = 16;
+          const ctx2d = canvas.getContext('2d');
+          if (ctx2d) {
+            ctx2d.fillStyle = '#111';
+            ctx2d.fillRect(0, 0, 16, 16);
+          }
+          const vStream = canvas.captureStream ? canvas.captureStream(1) : null;
+          if (vStream) {
+            for (const t of vStream.getVideoTracks()) {
+              t.enabled = false;
+              state.localTrackIds.add(t.id);
+              tracks.push(t);
+            }
+          }
+        }
+        if (tracks.length > 0) {
+          return new MediaStream(tracks);
+        }
+      } catch (_e) {}
+      const stream = await origGUM(constraints);
+      for (const t of stream.getTracks()) state.localTrackIds.add(t.id);
+      return stream;
+    };
+  }
+
+  // 2. Passive WebSocket signaling sniffer for Yandex Telemost participant metadata
+  function indexSignalingObject(obj, inheritedName, depth) {
+    if (!obj || typeof obj !== 'object' || depth > 9) return;
+    if (Array.isArray(obj)) {
+      for (let i = 0; i < obj.length && i < 200; i++) {
+        indexSignalingObject(obj[i], inheritedName, depth + 1);
+      }
+      return;
+    }
+    const candidateRaw =
+      obj.displayName || obj.display_name || obj.fullName || obj.full_name ||
+      obj.userName || obj.user_name || obj.participantName || obj.speakerName ||
+      (typeof obj.name === 'string' && (obj.peerId || obj.participantId || obj.userId || obj.uid || obj.ssrc || obj.streams || obj.tracks || obj.userInfo) ? obj.name : '') ||
+      (obj.userInfo && (obj.userInfo.displayName || obj.userInfo.name || obj.userInfo.fullName)) ||
+      (obj.user && (obj.user.displayName || obj.user.name));
+    const name = cleanName(candidateRaw) || inheritedName || '';
+
+    if (name) {
+      const peerId = obj.peerId || obj.peer_id || obj.participantId || obj.participant_id || obj.endpointId || obj.id;
+      if (peerId && (typeof peerId === 'string' || typeof peerId === 'number')) {
+        state.peerNames.set(String(peerId), name);
+      }
+      const streamId = obj.streamId || obj.stream_id || obj.mediaStreamId || obj.msid;
+      if (streamId && typeof streamId === 'string') {
+        state.streamNames.set(streamId.split(' ')[0], name);
+      }
+      const trackId = obj.trackId || obj.track_id || obj.audioTrackId;
+      if (trackId && typeof trackId === 'string') {
+        state.trackNames.set(trackId, name);
+      }
+      const mid = obj.mid !== undefined ? obj.mid : obj.audioMid;
+      if (mid !== undefined && mid !== null && String(mid) !== '') {
+        state.midNames.set(String(mid), name);
+      }
+      const ssrcs = [];
+      if (obj.ssrc !== undefined && obj.ssrc !== null) ssrcs.push(obj.ssrc);
+      if (obj.audioSsrc !== undefined && obj.audioSsrc !== null) ssrcs.push(obj.audioSsrc);
+      if (Array.isArray(obj.ssrcs)) ssrcs.push(...obj.ssrcs);
+      for (const s of ssrcs) {
+        if (typeof s === 'number' || (typeof s === 'string' && /^\d+$/.test(s))) {
+          state.ssrcNames.set(String(s), name);
+        }
+      }
+    }
+
+    for (const k of Object.keys(obj)) {
+      const val = obj[k];
+      if (val && typeof val === 'object') {
+        // Map dictionary keyed by peerId when entries carry display names or ssrcs
+        indexSignalingObject(val, name, depth + 1);
+      }
+    }
+  }
+
+  const OrigWebSocket = window.WebSocket;
+  if (OrigWebSocket) {
+    function WrappedWebSocket(url, protocols) {
+      const ws = protocols !== undefined ? new OrigWebSocket(url, protocols) : new OrigWebSocket(url);
+      ws.addEventListener('message', (ev) => {
+        try {
+          if (typeof ev.data === 'string' && ev.data.length > 2 && ev.data.length < 2000000) {
+            const first = ev.data.charCodeAt(0);
+            if (first === 123 || first === 91) { // '{' or '['
+              indexSignalingObject(JSON.parse(ev.data), '', 0);
+            }
+          }
+        } catch (_e) {}
+      });
+      return ws;
+    }
+    WrappedWebSocket.prototype = OrigWebSocket.prototype;
+    Object.assign(WrappedWebSocket, OrigWebSocket);
+    window.WebSocket = WrappedWebSocket;
+  }
+
+  // 3. DOM tile & active-speaker scanner
+  function extractTileName(el) {
+    let cur = el;
+    for (let d = 0; cur && d < 8 && cur !== document.body; d++, cur = cur.parentElement) {
+      const aria = cleanName(cur.getAttribute && (cur.getAttribute('aria-label') || cur.getAttribute('data-participant-name') || cur.getAttribute('title') || ''));
+      if (aria && aria.length <= 50) return aria;
+      const nameNode = cur.querySelector && cur.querySelector(
+        '[data-test-id*="name" i], [class*="ParticipantName" i], [class*="peerName" i], ' +
+        '[class*="userName" i], [class*="displayName" i], [class*="Title" i], [class*="name" i]'
+      );
+      if (nameNode && nameNode.innerText) {
+        const line = cleanName(nameNode.innerText.split('
+')[0]);
+        if (line) return line;
+      }
+    }
+    return '';
+  }
+
+  function scanDomParticipants() {
+    try {
+      const mediaEls = document.querySelectorAll('video, audio');
+      mediaEls.forEach((el) => {
+        const so = el.srcObject;
+        if (so && typeof so.getTracks === 'function') {
+          so.getAudioTracks().forEach((t) => attachTrackRecorder(t, so, null, null));
+          const tileName = extractTileName(el);
+          if (tileName) {
+            if (so.id) state.streamNames.set(so.id, tileName);
+            so.getAudioTracks().forEach((t) => state.trackNames.set(t.id, tileName));
+          }
+        }
+      });
+      const speakingEls = document.querySelectorAll(
+        '[class*="speaking" i], [class*="activeSpeaker" i], [class*="talking" i], [data-speaking="true"]'
+      );
+      const now = Date.now();
+      speakingEls.forEach((el) => {
+        const nm = extractTileName(el) || cleanName((el.innerText || '').split('
+')[0]);
+        if (nm) state.activeDomSpeakers.push({ name: nm, ts: now });
+      });
+      if (state.activeDomSpeakers.length > 40) {
+        state.activeDomSpeakers = state.activeDomSpeakers.filter((x) => now - x.ts < 5000);
+      }
+    } catch (_e) {}
+  }
+  setInterval(scanDomParticipants, 1000);
+
+  // 4. WebAudio pipeline helpers
+  function ensureAudioContext() {
+    if (!state.audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      state.audioCtx = new AC({ sampleRate: SAMPLE_RATE });
+    }
+    if (state.audioCtx.state === 'suspended') {
+      state.audioCtx.resume().catch(() => {});
+    }
+    return state.audioCtx;
+  }
+
+  function ensureSinkContainer() {
+    if (!state.sinkContainer && document.documentElement) {
+      const div = document.createElement('div');
+      div.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;';
+      div.setAttribute('data-hermes-telemost-sinks', '1');
+      document.documentElement.appendChild(div);
+      state.sinkContainer = div;
+    }
+    return state.sinkContainer;
+  }
+
+  function floatToInt16Bytes(float32Arr) {
+    const int16 = new Int16Array(float32Arr.length);
+    for (let i = 0; i < float32Arr.length; i++) {
+      let s = float32Arr[i];
+      if (s > 1) s = 1;
+      else if (s < -1) s = -1;
+      int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+    }
+    return new Uint8Array(int16.buffer);
+  }
+
+  function concatUint8(chunks) {
+    let total = 0;
+    for (const c of chunks) total += c.byteLength;
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      out.set(c, off);
+      off += c.byteLength;
+    }
+    return out;
+  }
+
+  function uint8ToBase64(bytes) {
+    let binary = '';
+    const step = 0x8000;
+    for (let i = 0; i < bytes.length; i += step) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    }
+    return btoa(binary);
+  }
+
+  function resolveTrackSpeaker(rec) {
+    // 1. Explicit label set on track or stream (e.g. E2E test or Telemost metadata)
+    const direct = cleanName(rec.track._hermesSpeaker || (rec.stream && rec.stream._hermesSpeaker) || '');
+    if (direct) return { name: direct, ssrc: rec.lastSsrc };
+
+    // 2. Active RTP synchronization/contributing source (handles pooled SFU audio tracks)
+    let activeSsrc = null;
+    if (rec.receiver) {
+      try {
+        const csrcs = rec.receiver.getContributingSources ? rec.receiver.getContributingSources() : [];
+        const ssrcs = rec.receiver.getSynchronizationSources ? rec.receiver.getSynchronizationSources() : [];
+        const all = [...csrcs, ...ssrcs];
+        let best = null;
+        for (const entry of all) {
+          const lvl = typeof entry.audioLevel === 'number' ? entry.audioLevel : 0.5;
+          if (!best || lvl > best.lvl) best = { src: String(entry.source), lvl };
+        }
+        if (best) activeSsrc = best.src;
+      } catch (_e) {}
+    }
+    if (activeSsrc) {
+      rec.lastSsrc = activeSsrc;
+      if (state.ssrcNames.has(activeSsrc)) {
+        return { name: state.ssrcNames.get(activeSsrc), ssrc: activeSsrc };
+      }
+    }
+
+    // 3. Track ID / Mid / Stream ID mappings from signaling or DOM tile
+    if (state.trackNames.has(rec.track.id)) {
+      return { name: state.trackNames.get(rec.track.id), ssrc: activeSsrc };
+    }
+    if (rec.mid && state.midNames.has(String(rec.mid))) {
+      return { name: state.midNames.get(String(rec.mid)), ssrc: activeSsrc };
+    }
+    if (rec.streamId && state.streamNames.has(rec.streamId)) {
+      return { name: state.streamNames.get(rec.streamId), ssrc: activeSsrc };
+    }
+    if (rec.streamId && state.peerNames.has(rec.streamId)) {
+      return { name: state.peerNames.get(rec.streamId), ssrc: activeSsrc };
+    }
+
+    // 4. Unambiguous single recent DOM active speaker
+    const now = Date.now();
+    const recent = new Set(
+      state.activeDomSpeakers.filter((x) => now - x.ts < 1800).map((x) => x.name)
+    );
+    if (recent.size === 1) {
+      return { name: Array.from(recent)[0], ssrc: activeSsrc };
+    }
+
+    // 5. Stable deterministic participant label per SSRC / stream / track
+    const fallbackKey = activeSsrc ? ('ssrc:' + activeSsrc) : (rec.streamId ? ('stream:' + rec.streamId) : ('track:' + rec.track.id));
+    return { name: stableFallback(fallbackKey), ssrc: activeSsrc };
+  }
+
+  function attachTrackRecorder(track, stream, receiver, transceiver) {
+    if (!track || track.kind !== 'audio') return;
+    if (state.localTrackIds.has(track.id)) return;
+    if (state.capturedTracks.has(track.id)) {
+      const existing = state.capturedTracks.get(track.id);
+      if (stream && !existing.stream) {
+        existing.stream = stream;
+        existing.streamId = stream.id || existing.streamId;
+      }
+      if (receiver && !existing.receiver) existing.receiver = receiver;
+      if (transceiver && existing.mid === null && transceiver.mid !== null) existing.mid = transceiver.mid;
+      return;
+    }
+
+    const ctx = ensureAudioContext();
+    const dedicatedStream = new MediaStream([track]);
+
+    // Attach hidden <audio> element so Chromium's WebRTC NetEq decodes incoming RTP packets
+    const container = ensureSinkContainer();
+    let sinkAudio = null;
+    if (container) {
+      sinkAudio = document.createElement('audio');
+      sinkAudio.autoplay = true;
+      sinkAudio.playsInline = true;
+      sinkAudio.muted = true;
+      sinkAudio.srcObject = dedicatedStream;
+      container.appendChild(sinkAudio);
+      sinkAudio.play().catch(() => {});
+    }
+
+    const source = ctx.createMediaStreamSource(dedicatedStream);
+    const processor = ctx.createScriptProcessor(FRAME_SIZE, 1, 1);
+    const zeroGain = ctx.createGain();
+    zeroGain.gain.value = 0;
+    source.connect(processor);
+    processor.connect(zeroGain);
+    zeroGain.connect(ctx.destination);
+
+    const rec = {
+      track,
+      stream: stream || null,
+      streamId: stream ? stream.id : '',
+      receiver: receiver || null,
+      mid: transceiver && transceiver.mid !== undefined ? transceiver.mid : null,
+      lastSsrc: null,
+      preroll: [],
+      active: false,
+      chunks: [],
+      voicedMs: 0,
+      silenceMs: 0,
+      totalMs: 0,
+      startMs: 0,
+      activeSsrcInUtterance: null,
+      speakerVotes: new Map(), // name -> energy weight
+      utterancesCount: 0,
+      lastSpeaker: '',
+      teardown: null,
+    };
+
+    function emitUtterance(endMs) {
+      if (!rec.active) return;
+      const chunks = rec.chunks;
+      const voicedMs = rec.voicedMs;
+      const startMs = rec.startMs;
+      const votes = rec.speakerVotes;
+      rec.active = false;
+      rec.chunks = [];
+      rec.voicedMs = 0;
+      rec.silenceMs = 0;
+      rec.totalMs = 0;
+      rec.activeSsrcInUtterance = null;
+      rec.speakerVotes = new Map();
+
+      if (voicedMs < MIN_VOICED_MS || chunks.length === 0) return;
+
+      let bestSpeaker = '';
+      let bestScore = -1;
+      votes.forEach((score, spk) => {
+        // Prefer named speakers over generic 'Участник N' if any real name vote arrived
+        const bonus = /^Участник \d+$/.test(spk) ? 0.25 : 1.0;
+        const weighted = score * bonus;
+        if (weighted > bestScore) {
+          bestScore = weighted;
+          bestSpeaker = spk;
+        }
+      });
+      if (!bestSpeaker) {
+        bestSpeaker = resolveTrackSpeaker(rec).name;
+      }
+      rec.lastSpeaker = bestSpeaker;
+      rec.utterancesCount += 1;
+      state.seq += 1;
+      const pcmBytes = concatUint8(chunks);
+      state.utteranceQueue.push({
+        seq: state.seq,
+        trackId: track.id,
+        streamId: rec.streamId,
+        ssrc: rec.lastSsrc,
+        speaker: bestSpeaker,
+        startMs: Math.round(startMs),
+        endMs: Math.round(endMs),
+        sampleRate: SAMPLE_RATE,
+        pcmBase64: uint8ToBase64(pcmBytes),
+      });
+    }
+
+    rec.flush = () => emitUtterance(Date.now());
+
+    processor.onaudioprocess = (ev) => {
+      const input = ev.inputBuffer.getChannelData(0);
+      let sumSq = 0;
+      for (let i = 0; i < input.length; i++) {
+        sumSq += input[i] * input[i];
+      }
+      const rms = Math.sqrt(sumSq / input.length);
+      const pcm = floatToInt16Bytes(input);
+      const now = Date.now();
+      const resolved = resolveTrackSpeaker(rec);
+
+      if (!rec.active) {
+        if (rms >= SPEECH_START_RMS) {
+          rec.active = true;
+          rec.startMs = now - (rec.preroll.length * FRAME_MS);
+          rec.chunks = [...rec.preroll, pcm];
+          rec.preroll = [];
+          rec.voicedMs = FRAME_MS;
+          rec.silenceMs = 0;
+          rec.totalMs = rec.chunks.length * FRAME_MS;
+          rec.activeSsrcInUtterance = resolved.ssrc;
+          rec.speakerVotes.set(resolved.name, rms);
+        } else {
+          rec.preroll.push(pcm);
+          if (rec.preroll.length > PREROLL_FRAMES) rec.preroll.shift();
+        }
+      } else {
+        // Split immediately if SSRC switched on a pooled SFU track
+        if (resolved.ssrc && rec.activeSsrcInUtterance && resolved.ssrc !== rec.activeSsrcInUtterance && rms >= SPEECH_CONT_RMS) {
+          emitUtterance(now - FRAME_MS);
+          rec.active = true;
+          rec.startMs = now - FRAME_MS;
+          rec.chunks = [pcm];
+          rec.voicedMs = FRAME_MS;
+          rec.silenceMs = 0;
+          rec.totalMs = FRAME_MS;
+          rec.activeSsrcInUtterance = resolved.ssrc;
+          rec.speakerVotes.set(resolved.name, rms);
+          return;
+        }
+        rec.chunks.push(pcm);
+        rec.totalMs += FRAME_MS;
+        if (rms >= SPEECH_CONT_RMS) {
+          rec.voicedMs += FRAME_MS;
+          rec.silenceMs = 0;
+          rec.speakerVotes.set(resolved.name, (rec.speakerVotes.get(resolved.name) || 0) + rms);
+        } else {
+          rec.silenceMs += FRAME_MS;
+        }
+        if (rec.silenceMs >= SILENCE_SPLIT_MS || rec.totalMs >= MAX_UTTERANCE_MS) {
+          emitUtterance(now);
+        }
+      }
+    };
+
+    rec.teardown = () => {
+      try { rec.flush(); } catch (_e) {}
+      try { processor.disconnect(); source.disconnect(); zeroGain.disconnect(); } catch (_e) {}
+      if (sinkAudio && sinkAudio.parentNode) sinkAudio.parentNode.removeChild(sinkAudio);
+    };
+    track.addEventListener('ended', () => rec.teardown());
+    state.capturedTracks.set(track.id, rec);
+  }
+
+  // 5. Hook RTCPeerConnection
+  const OrigPC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+  if (OrigPC) {
+    function WrappedRTCPeerConnection(...args) {
+      const pc = new OrigPC(...args);
+      pc.addEventListener('track', (ev) => {
+        try {
+          if (ev.track && ev.track.kind === 'audio') {
+            const stream = (ev.streams && ev.streams[0]) || null;
+            attachTrackRecorder(ev.track, stream, ev.receiver || null, ev.transceiver || null);
+          }
+        } catch (_e) {}
+      });
+      return pc;
+    }
+    WrappedRTCPeerConnection.prototype = OrigPC.prototype;
+    Object.assign(WrappedRTCPeerConnection, OrigPC);
+    window.RTCPeerConnection = WrappedRTCPeerConnection;
+    if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = WrappedRTCPeerConnection;
+  }
+
+  // 6. Hook HTMLMediaElement.prototype.srcObject setter as backup
+  const mediaProto = window.HTMLMediaElement && window.HTMLMediaElement.prototype;
+  const srcObjDesc = mediaProto ? Object.getOwnPropertyDescriptor(mediaProto, 'srcObject') : null;
+  if (srcObjDesc && srcObjDesc.set) {
+    Object.defineProperty(mediaProto, 'srcObject', {
+      configurable: true,
+      enumerable: srcObjDesc.enumerable,
+      get: srcObjDesc.get,
+      set(val) {
+        srcObjDesc.set.call(this, val);
+        try {
+          if (val && typeof val.getAudioTracks === 'function') {
+            ensureAudioContext();
+            val.getAudioTracks().forEach((t) => attachTrackRecorder(t, val, null, null));
+          }
+        } catch (_e) {}
+      },
+    });
+  }
+
+  // 7. Public bridge consumed by Playwright drain loop & tests
+  window.__hermesTelemostRegisterSpeaker = (key, name) => {
+    const clean = cleanName(name);
+    if (!clean || !key) return false;
+    state.trackNames.set(String(key), clean);
+    state.streamNames.set(String(key), clean);
+    state.ssrcNames.set(String(key), clean);
+    return true;
+  };
+
+  window.__hermesTelemostFlushAll = () => {
+    state.capturedTracks.forEach((rec) => {
+      try { rec.flush(); } catch (_e) {}
+    });
+    return state.utteranceQueue.length;
+  };
+
+  window.__hermesTelemostDrain = () => {
+    ensureAudioContext();
+    scanDomParticipants();
+    const utterances = state.utteranceQueue.slice();
+    state.utteranceQueue = [];
+    const participants = new Set();
+    state.peerNames.forEach((v) => participants.add(v));
+    state.streamNames.forEach((v) => participants.add(v));
+    state.trackNames.forEach((v) => participants.add(v));
+    state.capturedTracks.forEach((rec) => {
+      if (rec.lastSpeaker) participants.add(rec.lastSpeaker);
+    });
+    return {
+      utterances,
+      activeTracks: state.capturedTracks.size,
+      participants: Array.from(participants),
+    };
+  };
+})();
+"""

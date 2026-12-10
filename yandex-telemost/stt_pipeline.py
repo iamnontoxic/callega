@@ -1,0 +1,434 @@
+"""Per-participant WAV recording, GigaAM-v4 / Hermes STT transcription, and dialogue formatting."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+import wave
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_NOISE_TEXT_RE = re.compile(r'^[\s.,!?;:\-—…()\[\]]*$')
+
+
+def sanitize_speaker_filename(speaker: str) -> str:
+    """Convert a speaker display name into a safe Windows/POSIX filename stem."""
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", (speaker or "").strip())
+    cleaned = re.sub(r"\s+", "_", cleaned).strip("._ ")
+    return (cleaned[:60] or "Unknown")
+
+
+def write_pcm_to_wav(wav_path: Path, pcm_bytes: bytes, sample_rate: int = 16000) -> Path:
+    """Write raw s16le mono PCM bytes into a complete RIFF WAV file."""
+    wav_path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return wav_path
+
+
+class ParticipantAudioArchive:
+    """Maintains a separate valid ``.wav`` recording file per participant throughout the call."""
+
+    def __init__(self, participants_dir: Path, sample_rate: int = 16000) -> None:
+        self.participants_dir = participants_dir
+        self.sample_rate = sample_rate
+        self._lock = threading.Lock()
+        self._paths: dict[str, Path] = {}
+        self._bytes_written: dict[str, int] = {}
+
+    def append_utterance(self, speaker: str, pcm_bytes: bytes, *, pad_silence_ms: int = 250) -> Path:
+        """Append *pcm_bytes* (plus a brief natural pause separator) to *speaker*'s dedicated WAV."""
+        if not pcm_bytes:
+            raise ValueError("pcm_bytes must not be empty")
+        # Align to 2-byte s16le boundary
+        if len(pcm_bytes) % 2:
+            pcm_bytes = pcm_bytes[:-1]
+        safe = sanitize_speaker_filename(speaker)
+        with self._lock:
+            self.participants_dir.mkdir(parents=True, exist_ok=True)
+            wav_path = self._paths.get(speaker)
+            if wav_path is None:
+                candidate = self.participants_dir / f"{safe}.wav"
+                # Disambiguate if two distinct names sanitize identically
+                suffix = 2
+                while candidate in self._paths.values():
+                    candidate = self.participants_dir / f"{safe}_{suffix}.wav"
+                    suffix += 1
+                wav_path = candidate
+                self._paths[speaker] = wav_path
+
+            prior_bytes = self._bytes_written.get(speaker, 0)
+            silence = b"\x00\x00" * int(self.sample_rate * pad_silence_ms / 1000) if prior_bytes > 0 else b""
+            chunk = silence + pcm_bytes
+            new_total = prior_bytes + len(chunk)
+
+            if prior_bytes == 0 or not wav_path.is_file():
+                write_pcm_to_wav(wav_path, pcm_bytes, sample_rate=self.sample_rate)
+                self._bytes_written[speaker] = len(pcm_bytes)
+            else:
+                # Patch RIFF size (offset 4) and data chunk size (offset 40) after appending PCM
+                with open(wav_path, "r+b") as fh:
+                    fh.seek(0, 2)
+                    fh.write(chunk)
+                    file_size = fh.tell()
+                    data_size = max(0, file_size - 44)
+                    fh.seek(4)
+                    fh.write(struct.pack("<I", file_size - 8))
+                    fh.seek(40)
+                    fh.write(struct.pack("<I", data_size))
+                self._bytes_written[speaker] = data_size
+            return wav_path
+
+    def summary(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {
+                spk: {
+                    "wav_path": str(path),
+                    "audio_seconds": round(self._bytes_written.get(spk, 0) / (self.sample_rate * 2), 2),
+                }
+                for spk, path in self._paths.items()
+            }
+
+
+def _multipart_transcribe_http(
+    wav_path: Path,
+    url: str,
+    model: str = "gigaam-v4",
+    language: str = "",
+    timeout: float = 60.0,
+) -> str:
+    """POST *wav_path* to an OpenAI-compatible ``/v1/audio/transcriptions`` endpoint via stdlib."""
+    boundary = f"----HermesTelemost{uuid.uuid4().hex}"
+    parts: list[bytes] = []
+
+    def _add_field(name: str, value: str) -> None:
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n".encode("utf-8")
+        )
+
+    _add_field("model", model or "gigaam-v4")
+    _add_field("response_format", "json")
+    if language:
+        _add_field("language", language)
+
+    wav_bytes = wav_path.read_bytes()
+    parts.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{wav_path.name}"\r\n'
+        f"Content-Type: audio/wav\r\n\r\n".encode("utf-8")
+        + wav_bytes
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Accept": "application/json, text/plain",
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and "text" in parsed:
+                return str(parsed["text"] or "").strip()
+        except ValueError:
+            pass
+    return raw
+
+
+def _postprocess_text(
+    raw_text: str,
+    postprocess_url: str,
+    lang: str = "ru",
+    timeout: float = 4.0,
+) -> str:
+    """Polish raw ASR text (capitalization, punctuation, ITN) via local CPU postprocessor if online."""
+    if not postprocess_url or not raw_text.strip():
+        return raw_text
+    enabled = os.environ.get("HERMES_STT_POSTPROCESS", "1").strip().lower() not in {"0", "false", "no", "off"}
+    if not enabled:
+        return raw_text
+    try:
+        payload = json.dumps({"text": raw_text, "lang": lang or "ru"}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            postprocess_url,
+            data=payload,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                polished = data.get("text") if isinstance(data, dict) else None
+                if isinstance(polished, str) and polished.strip():
+                    return polished.strip()
+    except Exception:
+        pass
+    return raw_text
+
+
+def _speech_tools_cli_transcribe(wav_path: Path, timeout: float = 120.0) -> Optional[str]:
+    """Fallback to local HermesSpeechTools gigaam_stt.py bridge when configured on Windows/POSIX."""
+    roots: list[Path] = []
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        roots.append(Path(local_app) / "HermesSpeechTools")
+    roots.append(Path.home() / ".local" / "share" / "HermesSpeechTools")
+    for root in roots:
+        script = root / "gigaam_stt.py"
+        for py_rel in (Path("venv") / "Scripts" / "python.exe", Path("venv") / "bin" / "python"):
+            py_exe = root / py_rel
+            if py_exe.is_file() and script.is_file():
+                with tempfile.TemporaryDirectory(prefix="tm-cli-stt-") as td:
+                    out_txt = Path(td) / "out.txt"
+                    subprocess.run(
+                        [str(py_exe), str(script), str(wav_path), str(out_txt)],
+                        check=True,
+                        timeout=timeout,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if out_txt.is_file():
+                        return out_txt.read_text(encoding="utf-8", errors="replace").strip()
+    return None
+
+
+class SttTranscriber:
+    """Speech-to-text adapter: local OpenAI-compatible STT (GigaAM-v4 + postprocessor) -> CLI fallback."""
+
+    def __init__(
+        self,
+        *,
+        stt_url: str = "http://127.0.0.1:8765/v1/audio/transcriptions",
+        stt_model: str = "gigaam-v4",
+        language: str = "ru",
+        postprocess_url: Optional[str] = None,
+        custom_fn: Optional[Callable[[Path], str]] = None,
+    ) -> None:
+        self.stt_url = (stt_url or "").strip()
+        self.stt_model = (stt_model or "gigaam-v4").strip()
+        self.language = (language or "").strip()
+        if postprocess_url is None:
+            self.postprocess_url = os.environ.get(
+                "HERMES_STT_POSTPROCESS_URL", "http://127.0.0.1:8767/postprocess"
+            ).strip()
+        else:
+            self.postprocess_url = postprocess_url.strip()
+        self._custom_fn = custom_fn
+        self.last_backend = "uninitialized"
+
+    def transcribe_pcm(self, pcm_bytes: bytes, *, sample_rate: int = 16000, tmp_dir: Optional[Path] = None) -> str:
+        if not pcm_bytes or len(pcm_bytes) < int(sample_rate * 2 * 0.2):
+            return ""
+        with tempfile.TemporaryDirectory(prefix="tm-utt-", dir=str(tmp_dir) if tmp_dir else None) as td:
+            wav_path = write_pcm_to_wav(Path(td) / "utterance.wav", pcm_bytes, sample_rate=sample_rate)
+            return self.transcribe_wav(wav_path)
+
+    def transcribe_wav(self, wav_path: Path) -> str:
+        if self._custom_fn is not None:
+            self.last_backend = "custom"
+            return self._clean(self._custom_fn(wav_path))
+
+        errors: list[str] = []
+        if self.stt_url:
+            try:
+                text = _multipart_transcribe_http(
+                    wav_path, url=self.stt_url, model=self.stt_model, language=self.language
+                )
+                if text and (not self.language or self.language.lower().startswith("ru")):
+                    text = _postprocess_text(text, self.postprocess_url, lang="ru")
+                self.last_backend = f"http:{self.stt_model}"
+                return self._clean(text)
+            except Exception as exc:
+                errors.append(f"local_http({exc})")
+
+        try:
+            cli_text = _speech_tools_cli_transcribe(wav_path)
+            if cli_text is not None:
+                self.last_backend = "cli:gigaam_stt"
+                return self._clean(cli_text)
+        except Exception as exc:
+            errors.append(f"speech_tools_cli({exc})")
+
+        raise RuntimeError("STT failed across all backends: " + "; ".join(errors))
+
+    @staticmethod
+    def _clean(text: str) -> str:
+        s = re.sub(r"\s+", " ", (text or "")).strip()
+        if not s or _NOISE_TEXT_RE.match(s):
+            return ""
+        return s
+
+
+@dataclass
+class UtteranceSegment:
+    seq: int
+    speaker: str
+    text: str
+    start_ms: int
+    end_ms: int
+    track_id: str = ""
+    participant_wav: str = ""
+
+    @property
+    def duration_s(self) -> float:
+        return round(max(0.1, (self.end_ms - self.start_ms) / 1000.0), 2)
+
+    def to_dict(self) -> dict[str, Any]:
+        ts = time.strftime("%H:%M:%S", time.localtime(self.start_ms / 1000.0))
+        return {
+            "seq": self.seq,
+            "ts": ts,
+            "startMs": self.start_ms,
+            "endMs": self.end_ms,
+            "durationSec": self.duration_s,
+            "speaker": self.speaker,
+            "trackId": self.track_id,
+            "text": self.text,
+            "participantWav": self.participant_wav,
+        }
+
+
+@dataclass
+class DialogueTurn:
+    speaker: str
+    start_ms: int
+    end_ms: int
+    texts: list[str] = field(default_factory=list)
+
+    @property
+    def timestamp(self) -> str:
+        return time.strftime("%H:%M:%S", time.localtime(self.start_ms / 1000.0))
+
+    @property
+    def text(self) -> str:
+        merged = " ".join(t.strip() for t in self.texts if t.strip())
+        return re.sub(r"\s+", " ", merged).strip()
+
+    def format_line(self) -> str:
+        return f"[{self.timestamp}] {self.speaker}: {self.text}"
+
+
+def build_dialogue_turns(segments: list[UtteranceSegment], *, merge_gap_ms: int = 4000) -> list[DialogueTurn]:
+    """Sort multi-speaker segments chronologically by ``start_ms`` and coalesce adjacent
+    micro-phrases from the same speaker (when nobody else spoke in between and gap <= *merge_gap_ms*)."""
+    ordered = sorted((s for s in segments if s.text.strip()), key=lambda s: (s.start_ms, s.seq))
+    turns: list[DialogueTurn] = []
+    for seg in ordered:
+        if (
+            turns
+            and turns[-1].speaker == seg.speaker
+            and (seg.start_ms - turns[-1].end_ms) <= merge_gap_ms
+        ):
+            turns[-1].texts.append(seg.text)
+            turns[-1].end_ms = max(turns[-1].end_ms, seg.end_ms)
+        else:
+            turns.append(
+                DialogueTurn(
+                    speaker=seg.speaker,
+                    start_ms=seg.start_ms,
+                    end_ms=seg.end_ms,
+                    texts=[seg.text],
+                )
+            )
+    return turns
+
+
+class DialogueTranscriptStore:
+    """Thread-safe persistent store writing ``segments.jsonl``, ``transcript.txt``, and ``transcript.md``."""
+
+    def __init__(self, out_dir: Path, *, meeting_id: str, url: str) -> None:
+        self.out_dir = out_dir
+        self.meeting_id = meeting_id
+        self.url = url
+        self.segments_path = out_dir / "segments.jsonl"
+        self.transcript_path = out_dir / "transcript.txt"
+        self.markdown_path = out_dir / "transcript.md"
+        self._lock = threading.Lock()
+        self._segments: list[UtteranceSegment] = []
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    def add_segment(self, segment: UtteranceSegment, archive_summary: Optional[dict[str, Any]] = None) -> int:
+        if not segment.text.strip():
+            return self.turn_count()
+        with self._lock:
+            self._segments.append(segment)
+            with self.segments_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(segment.to_dict(), ensure_ascii=False) + "\n")
+            turns = self._rewrite_outputs_locked(archive_summary or {})
+            return len(turns)
+
+    def turn_count(self) -> int:
+        with self._lock:
+            return len(build_dialogue_turns(self._segments))
+
+    def segment_count(self) -> int:
+        with self._lock:
+            return len(self._segments)
+
+    def _rewrite_outputs_locked(self, archive_summary: dict[str, Any]) -> list[DialogueTurn]:
+        turns = build_dialogue_turns(self._segments)
+        dialogue_text = "\n".join(t.format_line() for t in turns) + ("\n" if turns else "")
+        self.transcript_path.write_text(dialogue_text, encoding="utf-8")
+
+        # Compute per-speaker stats
+        stats: dict[str, dict[str, Any]] = {}
+        for seg in self._segments:
+            entry = stats.setdefault(seg.speaker, {"turns": 0, "seconds": 0.0})
+            entry["seconds"] += seg.duration_s
+        for t in turns:
+            stats.setdefault(t.speaker, {"turns": 0, "seconds": 0.0})["turns"] += 1
+
+        started_str = (
+            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(turns[0].start_ms / 1000.0))
+            if turns else time.strftime("%Y-%m-%d %H:%M:%S")
+        )
+        md_lines = [
+            "# Транскрибация встречи — Яндекс Телемост",
+            "",
+            f"- **Встреча:** `{self.meeting_id}` ({self.url})",
+            f"- **Начало записи:** {started_str}",
+            f"- **Участников с речью:** {len(stats)}",
+        ]
+        if stats:
+            md_lines.append("")
+            md_lines.append("## Участники и аудиодорожки")
+            for spk, st in stats.items():
+                wav_info = (archive_summary.get(spk) or {}).get("wav_path", "")
+                wav_note = f" — `{Path(wav_info).name}`" if wav_info else ""
+                md_lines.append(
+                    f"- **{spk}**: {st['turns']} реплик, ~{round(st['seconds'], 1)} сек речи{wav_note}"
+                )
+        md_lines.extend(["", "---", "", "## Диалог", ""])
+        for t in turns:
+            md_lines.append(f"**[{t.timestamp}] {t.speaker}:** {t.text}")
+            md_lines.append("")
+        self.markdown_path.write_text("\n".join(md_lines), encoding="utf-8")
+        return turns
