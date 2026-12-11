@@ -11,6 +11,7 @@ import signal
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -104,6 +105,15 @@ def find_chromium_executable() -> Optional[str]:
     return None
 
 
+def _log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        sys.stdout.write(f"[{ts}] [telemost_bot] {msg}\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+
 def _quiet(fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
@@ -170,8 +180,9 @@ _CONTINUE_IN_BROWSER_RE = re.compile(
     r"Продолжить в браузере|Открыть в браузере|Подключиться в браузере|Continue in browser|Open in browser",
     re.IGNORECASE,
 )
+# Exclude bare 'Войти' so Yandex 360 account-login buttons are never clicked during guest join
 _JOIN_BTN_RE = re.compile(
-    r"^(?:Подключиться(?: к встрече)?|Войти(?: на встречу)?|Присоединиться|Join(?: meeting| call)?)$",
+    r"^(?:Подключиться(?: к встрече)?|Войти на встречу|Присоединиться(?: к встрече)?|Join(?: meeting| call)?)$",
     re.IGNORECASE,
 )
 _MUTE_MIC_RE = re.compile(
@@ -194,6 +205,42 @@ _ENDED_RE = re.compile(
     r"Встреча заверш(?:илась|ена)|Конференция завершена|Вы вышли из встречи|Вас удалили|Meeting (?:has )?ended|You left the meeting",
     re.IGNORECASE,
 )
+_WRAPPER_SHELL_PROBE_JS = r"""
+(() => {
+  const hasGlobalBar = !!document.querySelector('[data-testid="orb-global-bar"], [data-test-id="orb-global-bar"]');
+  if (!hasGlobalBar) return false;
+  const hasCallRoot = !!document.querySelector(
+    '[data-testid="call-content"], [data-test-id="call-content"], ' +
+    '[data-testid="join-call-screen"], [data-test-id="join-call-screen"], ' +
+    '[data-testid="enter-conference-button"], [data-test-id="enter-conference-button"], ' +
+    '.GoloomParticipantsRenderer, [data-telemost-in-call="1"]'
+  );
+  return !hasCallRoot;
+})();
+"""
+_JOIN_CONNECTING_PROBE_JS = r"""
+(() => {
+  const btn = document.querySelector('[data-testid="enter-conference-button"], [data-test-id="enter-conference-button"]');
+  if (!btn) return false;
+  return !!btn.querySelector('[data-testid="orb-spinner"], [data-test-id="orb-spinner"], [aria-label="Loading" i]');
+})();
+"""
+_FEEDBACK_MODAL_PROBE_JS = r"""
+(() => {
+  const isVis = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const els = document.querySelectorAll(
+    '[data-testid="telemost-feedback-modal"], [data-test-id="telemost-feedback-modal"], ' +
+    '[data-testid="telemost-feedback-submit"], [data-test-id="telemost-feedback-submit"]'
+  );
+  return Array.from(els).some(isVis);
+})();
+"""
 _LEAVE_CLICK_JS = r"""
 (() => {
   const isVis = (el) => {
@@ -203,11 +250,28 @@ _LEAVE_CLICK_JS = r"""
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   };
-  const sel = 'button[aria-label*="Выйти" i], button[aria-label*="Покинуть" i], ' +
-              'button[aria-label*="Завершить" i], button[aria-label*="Leave" i], ' +
-              'button[title*="Выйти" i], button[title*="Покинуть" i], [data-test-id*="leave" i], [data-test-id*="hangup" i]';
-  const btn = Array.from(document.querySelectorAll(sel)).find(isVis);
-  if (btn) btn.click();
+  const hasGlobalBar = !!document.querySelector('[data-testid="orb-global-bar"], [data-test-id="orb-global-bar"]');
+  const hasCallRoot = !!document.querySelector(
+    '[data-testid="call-content"], [data-test-id="call-content"], .GoloomParticipantsRenderer, [data-telemost-in-call="1"]'
+  );
+  if (hasGlobalBar && !hasCallRoot) return null;
+  const sels = [
+    '[data-testid="end-call-alt-button"], [data-test-id="end-call-alt-button"]',
+    '[data-testid*="end-call" i], [data-test-id*="end-call" i]',
+    '[data-testid*="leave" i], [data-test-id*="leave" i], [data-testid*="hangup" i], [data-test-id*="hangup" i]',
+    'button[aria-label*="Выйти из встречи" i], button[aria-label*="Выйти" i], button[aria-label*="Покинуть" i], button[aria-label*="Leave" i]',
+    'button[title*="Выйти из встречи" i], button[title*="Выйти" i], button[title*="Покинуть" i]',
+    'button[aria-label*="Завершить" i]',
+  ];
+  for (const s of sels) {
+    const btn = Array.from(document.querySelectorAll(s)).find(isVis);
+    if (btn) {
+      const desc = btn.getAttribute('data-testid') || btn.getAttribute('data-test-id') || btn.getAttribute('aria-label') || btn.innerText || s;
+      btn.click();
+      return String(desc).trim();
+    }
+  }
+  return null;
 })();
 """
 _ADMISSION_PROBE_JS = r"""
@@ -220,70 +284,225 @@ _ADMISSION_PROBE_JS = r"""
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   };
+  const hasGlobalBar = !!document.querySelector('[data-testid="orb-global-bar"], [data-test-id="orb-global-bar"]');
+  const hasCallRoot = !!document.querySelector(
+    '[data-testid="call-content"], [data-test-id="call-content"], .GoloomParticipantsRenderer'
+  );
+  if (hasGlobalBar && !hasCallRoot) return false;
+  const prejoinEls = document.querySelectorAll(
+    '[data-testid="join-call-screen"], [data-test-id="join-call-screen"], ' +
+    '[data-testid="enter-conference-button"], [data-test-id="enter-conference-button"]'
+  );
+  if (Array.from(prejoinEls).some(isVis)) return false;
   const sels = [
-    '[data-test-id*="leave" i], [data-test-id*="hangup" i]',
-    'button[aria-label*="Выйти" i], button[aria-label*="Покинуть" i], button[aria-label*="Leave" i]',
-    'button[title*="Выйти" i], button[title*="Покинуть" i]',
+    '[data-testid="end-call-alt-button"], [data-test-id="end-call-alt-button"]',
+    '.GoloomParticipantsRenderer',
+    '[data-testid="participants-button"], [data-test-id="participants-button"]',
+    '[data-testid*="end-call" i], [data-test-id*="end-call" i]',
+    '[data-testid*="leave" i], [data-test-id*="leave" i], [data-testid*="hangup" i], [data-test-id*="hangup" i]',
+    'button[aria-label*="Выйти из встречи" i], button[aria-label*="Покинуть" i], button[aria-label*="Leave" i]',
+    'button[title*="Выйти из встречи" i], button[title*="Покинуть" i]',
   ];
   return sels.some((s) => Array.from(document.querySelectorAll(s)).some(isVis));
 })();
 """
 
 
-def _mute_prejoin_av(page) -> None:
-    for pattern in (_MUTE_CAM_RE, _MUTE_MIC_RE):
-        btn = _visible(page.get_by_role("button", name=pattern))
-        if btn is not None:
-            _quiet(btn.click, timeout=2_000)
+def _all_live_frames(page) -> list[Any]:
+    raw_frames = getattr(page, "frames", None)
+    if not isinstance(raw_frames, (list, tuple)) or not raw_frames:
+        return [page]
+    out: list[Any] = []
+    for fr in raw_frames:
+        try:
+            if hasattr(fr, "is_detached") and fr.is_detached():
+                continue
+            f_url = getattr(fr, "url", "") or ""
+            if f_url in ("", "about:blank"):
+                continue
+            out.append(fr)
+        except Exception:
+            continue
+    return out
 
 
-def _fill_guest_name(page, guest_name: str) -> bool:
+def _is_call_child_frame(page, frame) -> bool:
+    main_fr = getattr(page, "main_frame", None)
+    if main_fr is not None and frame == main_fr:
+        return False
+    f_url = (getattr(frame, "url", "") or "").lower()
+    if "/private-join/" in f_url:
+        return True
+    if "telemost." in f_url and not bool(_quiet(frame.evaluate, _WRAPPER_SHELL_PROBE_JS)):
+        return True
+    return False
+
+
+def _candidate_call_frames(page) -> list[Any]:
+    frames = _all_live_frames(page)
+    child_calls = [fr for fr in frames if _is_call_child_frame(page, fr)]
+    if child_calls:
+        child_calls.sort(key=lambda fr: 0 if "/private-join/" in (getattr(fr, "url", "") or "").lower() else 1)
+        return child_calls
+    main_fr = getattr(page, "main_frame", None)
+    fallback = [fr for fr in frames if main_fr is None or fr == main_fr]
+    return [fr for fr in fallback if not bool(_quiet(fr.evaluate, _WRAPPER_SHELL_PROBE_JS))]
+
+
+def _frames_have_text(frames: list[Any], pattern: re.Pattern) -> bool:
+    return any(_visible(fr.get_by_text(pattern)) is not None for fr in frames)
+
+
+def _probe_in_call(page) -> Optional[Any]:
+    for fr in _candidate_call_frames(page):
+        if bool(_quiet(fr.evaluate, _ADMISSION_PROBE_JS)):
+            return fr
+    return None
+
+
+def _click_leave(page) -> Optional[str]:
+    for fr in _candidate_call_frames(page):
+        clicked = _quiet(fr.evaluate, _LEAVE_CLICK_JS)
+        if clicked:
+            _log(f"Clicked leave button ({clicked!r}) in frame {(getattr(fr, 'url', '') or '')[:100]}")
+            return str(clicked)
+    return None
+
+
+def _target_frames(target) -> list[Any]:
+    if hasattr(target, "frames"):
+        return _candidate_call_frames(target)
+    return [target]
+
+
+def _mute_prejoin_av(target) -> None:
+    mute_specs = (
+        ("[data-testid='turn-off-camera-button'], [data-test-id='turn-off-camera-button']", _MUTE_CAM_RE, "camera"),
+        ("[data-testid='turn-off-mic-button'], [data-test-id='turn-off-mic-button']", _MUTE_MIC_RE, "mic"),
+    )
+    for fr in _target_frames(target):
+        for css_sel, pattern, label in mute_specs:
+            btn = _visible(fr.locator(css_sel))
+            if btn is not None:
+                aria = (_quiet(btn.get_attribute, "aria-label") or _quiet(btn.get_attribute, "title") or "").strip()
+                if aria and not pattern.search(aria):
+                    btn = None
+            if btn is None:
+                btn = _visible(fr.get_by_role("button", name=pattern))
+            if btn is not None and _quiet(lambda b=btn: (b.click(timeout=2_000), True)):
+                _log(f"Muted {label} in frame {(getattr(fr, 'url', '') or '')[:100]}")
+
+
+def _fill_guest_name(target, guest_name: str) -> bool:
     selectors = (
+        'input[data-testid="orb-textinput-input"], input[data-test-id="orb-textinput-input"]',
         'input[placeholder*="имя" i]',
         'input[placeholder*="name" i]',
         'input[aria-label*="имя" i]',
         'input[aria-label*="name" i]',
-        '[data-test-id*="name" i] input',
+        '[data-testid*="name" i] input, [data-test-id*="name" i] input',
         'input[name*="name" i]',
+        '[data-testid="join-call-screen"] input, [data-test-id="join-call-screen"] input',
         'input[type="text"]',
     )
-    for sel in selectors:
-        box = _visible(page.locator(sel))
-        if box is not None:
-            cur = _quiet(box.input_value) or ""
-            if cur.strip() != guest_name.strip():
-                _quiet(box.fill, guest_name, timeout=2_000)
-            return True
+    for fr in _target_frames(target):
+        for sel in selectors:
+            box = _visible(fr.locator(sel))
+            if box is not None:
+                cur = (_quiet(box.input_value) or "").strip()
+                if cur != guest_name.strip():
+                    _quiet(box.fill, guest_name, timeout=2_000)
+                    _log(f"Filled guest name {guest_name!r} (was {cur!r}) via {sel} in {(getattr(fr, 'url', '') or '')[:90]}")
+                return True
     return False
 
 
-def _join_telemost(page, guest_name: str, state: BotState, timeout: float = 35.0) -> None:
-    deadline = time.time() + timeout
+def _join_telemost(
+    page,
+    guest_name: str,
+    state: BotState,
+    timeout: float = 65.0,
+    *,
+    stop_flag: Optional[dict] = None,
+    out_dir: Optional[Path] = None,
+) -> Optional[Any]:
+    t0 = time.time()
+    deadline = t0 + timeout
+    last_continue_click = 0.0
+    join_clicked_at = 0.0
+    last_progress_log = 0.0
     name_filled = False
+
     while time.time() < deadline:
-        if bool(_quiet(page.evaluate, _ADMISSION_PROBE_JS)):
-            return
-        # 1. Dismiss 'Open desktop app?' interstitial if shown
-        for role in ("button", "link"):
-            cont = _visible(page.get_by_role(role, name=_CONTINUE_IN_BROWSER_RE))
-            if cont is not None:
-                _quiet(cont.click, timeout=2_500)
-                time.sleep(0.4)
-        # 2. Fill guest display name
-        if not name_filled:
-            name_filled = _fill_guest_name(page, guest_name)
-        # 3. Mute mic & camera before clicking join
-        _mute_prejoin_av(page)
-        # 4. Click Join
-        join_btn = _visible(page.get_by_role("button", name=_JOIN_BTN_RE))
-        if join_btn is None:
-            join_btn = _visible(page.locator('[data-test-id*="join" i], button:has-text("Подключиться")'))
-        if join_btn is not None and _quiet(lambda: (join_btn.click(timeout=3_000), True)):
-            time.sleep(0.6)
-            if _visible(page.get_by_text(_LOBBY_RE)) is not None:
-                state.set(lobbyWaiting=True)
-            return
+        if stop_flag is not None and _stop_requested(stop_flag, out_dir):
+            _log("Stop signal received during pre-join; aborting join loop")
+            return None
+        now = time.time()
+        admitted_fr = _probe_in_call(page)
+        if admitted_fr is not None:
+            _mute_prejoin_av(admitted_fr)
+            state.set(inCall=True, lobbyWaiting=False, joinedAt=now)
+            _log(f"Admitted to call (inCall=True) after {now - t0:.1f}s in frame {(getattr(admitted_fr, 'url', '') or '')[:100]}")
+            return admitted_fr
+
+        live_frames = _all_live_frames(page)
+        if _frames_have_text(live_frames, _DENIED_RE):
+            _log("Detected denied/invalid meeting banner during join")
+            return None
+
+        call_frames = _candidate_call_frames(page)
+        if join_clicked_at > 0 and _frames_have_text(call_frames or live_frames, _LOBBY_RE):
+            state.set(lobbyWaiting=True)
+            _log("Entered waiting room (lobbyWaiting=True); waiting for host admission")
+            return None
+
+        # 1. Dismiss 'Continue in browser' interstitial on wrapper frame until call iframe mounts
+        has_child_call = any(_is_call_child_frame(page, f) for f in call_frames)
+        if not has_child_call and join_clicked_at == 0.0 and (now - last_continue_click) >= 2.5:
+            for fr in live_frames:
+                clicked_cont = False
+                for role in ("button", "link"):
+                    cont = _visible(fr.get_by_role(role, name=_CONTINUE_IN_BROWSER_RE))
+                    if cont is not None and _quiet(lambda c=cont: (c.click(timeout=2_500), True)):
+                        last_continue_click = time.time()
+                        clicked_cont = True
+                        _log(f"Clicked 'Continue in browser' ({role}) in frame {(getattr(fr, 'url', '') or '')[:100]}")
+                        time.sleep(0.5)
+                        break
+                if clicked_cont:
+                    break
+
+        # 2-4. Inside candidate call frame(s) (e.g. /private-join/...), fill guest name, mute A/V, click Join
+        for fr in call_frames:
+            if _fill_guest_name(fr, guest_name):
+                name_filled = True
+            _mute_prejoin_av(fr)
+            if bool(_quiet(fr.evaluate, _JOIN_CONNECTING_PROBE_JS)):
+                continue
+            if (now - join_clicked_at) < 6.0:
+                continue
+            join_btn = _visible(
+                fr.locator('[data-testid="enter-conference-button"], [data-test-id="enter-conference-button"]')
+            )
+            if join_btn is None:
+                join_btn = _visible(fr.get_by_role("button", name=_JOIN_BTN_RE))
+            if join_btn is not None and _quiet(lambda jb=join_btn: (jb.click(timeout=3_000), True)):
+                join_clicked_at = time.time()
+                _log(f"Clicked conference join button in frame {(getattr(fr, 'url', '') or '')[:100]}")
+                time.sleep(0.8)
+                break
+
+        if (now - last_progress_log) >= 6.0:
+            last_progress_log = now
+            urls = [(getattr(f, "url", "") or "")[:80] for f in live_frames]
+            _log(
+                f"Join wait: elapsed={now - t0:.1f}s frames={len(live_frames)} call_frames={len(call_frames)} "
+                f"name_filled={name_filled} join_clicked={join_clicked_at > 0} urls={urls}"
+            )
         time.sleep(0.5)
+
+    _log(f"Join loop timed out after {timeout:.1f}s without entering call")
+    return None
 
 
 def _stop_requested(stop_flag: dict, out_dir: Optional[Path]) -> bool:
@@ -309,14 +528,27 @@ def _config_from_env() -> SimpleNamespace:
 
 
 def _drain_page_utterances(page, utt_queue: queue.Queue, state: BotState, *, flush_first: bool = False) -> None:
-    if flush_first:
-        _quiet(page.evaluate, "window.__hermesTelemostFlushAll && window.__hermesTelemostFlushAll()")
-    payload = _quiet(page.evaluate, "window.__hermesTelemostDrain && window.__hermesTelemostDrain()")
-    if not isinstance(payload, dict):
+    frames = _all_live_frames(page)
+    if not frames:
         return
-    utterances = payload.get("utterances") or []
-    participants = payload.get("participants") or []
-    active_tracks = int(payload.get("activeTracks") or 0)
+    utterances: list[Any] = []
+    participants: list[str] = []
+    active_tracks = 0
+    any_payload = False
+
+    for fr in frames:
+        if flush_first:
+            _quiet(fr.evaluate, "window.__hermesTelemostFlushAll && window.__hermesTelemostFlushAll()")
+        payload = _quiet(fr.evaluate, "window.__hermesTelemostDrain && window.__hermesTelemostDrain()")
+        if not isinstance(payload, dict):
+            continue
+        any_payload = True
+        utterances.extend(payload.get("utterances") or [])
+        participants.extend(str(p) for p in (payload.get("participants") or []) if p)
+        active_tracks += int(payload.get("activeTracks") or 0)
+
+    if not any_payload:
+        return
 
     enqueued = 0
     for item in utterances:
@@ -337,7 +569,11 @@ def _drain_page_utterances(page, utt_queue: queue.Queue, state: BotState, *, flu
         })
         enqueued += 1
 
-    known = list(dict.fromkeys([*(state.get("participants") or []), *(str(p) for p in participants if p)]))
+    prev_tracks = int(state.get("activeTracks") or 0)
+    prev_parts = list(state.get("participants") or [])
+    known = list(dict.fromkeys([*prev_parts, *participants]))
+    if active_tracks != prev_tracks or known != prev_parts or enqueued > 0:
+        _log(f"WebRTC drain: activeTracks={active_tracks} participants={known} newlyQueued={enqueued}")
     state.set(
         activeTracks=active_tracks,
         participants=known,
@@ -350,12 +586,18 @@ def run_bot() -> int:
     cfg = _config_from_env()
     if not is_safe_telemost_url(cfg.url):
         sys.stderr.write(f"yandex_telemost bot: refusing unsafe URL: {cfg.url!r}\n")
+        sys.stderr.flush()
         return 2
     if cfg.out_dir is None:
         sys.stderr.write("yandex_telemost bot: HERMES_TELEMOST_OUT_DIR is required\n")
+        sys.stderr.flush()
         return 2
 
     meeting_id = meeting_id_from_url(cfg.url)
+    _log(
+        f"Starting bot pid={os.getpid()} meeting_id={meeting_id} url={cfg.url} "
+        f"guest_name={cfg.guest_name!r} headed={cfg.headed} stt_model={cfg.stt_model!r}"
+    )
     state = BotState(out_dir=cfg.out_dir, meeting_id=meeting_id, url=cfg.url)
     archive = ParticipantAudioArchive(cfg.out_dir / "participants", sample_rate=16000)
     store = DialogueTranscriptStore(cfg.out_dir, meeting_id=meeting_id, url=cfg.url)
@@ -373,6 +615,7 @@ def run_bot() -> int:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
+        _log(f"FATAL: playwright not installed: {exc}")
         state.set(error=f"playwright not installed: {exc}", exited=True)
         return 3
 
@@ -404,6 +647,7 @@ def run_bot() -> int:
                         participant_wav=wav_file_str,
                     )
                     turns_total = store.add_segment(seg, archive_summary=archive.summary())
+                    _log(f"STT [{job['speaker']}] ({transcriber.last_backend}): {text}")
                 state.set(
                     utterancesTranscribed=int(state.get("utterancesTranscribed") or 0) + (1 if text else 0),
                     utterancesPending=utt_queue.qsize(),
@@ -413,6 +657,7 @@ def run_bot() -> int:
                     participantWavs=archive.summary(),
                 )
             except Exception as exc:
+                _log(f"STT error ({job.get('speaker')}): {exc}")
                 state.set(error=f"STT error ({job.get('speaker')}): {exc}", utterancesPending=utt_queue.qsize())
             finally:
                 utt_queue.task_done()
@@ -425,6 +670,9 @@ def run_bot() -> int:
         "--use-fake-device-for-media-stream",
         "--autoplay-policy=no-user-gesture-required",
         "--disable-blink-features=AutomationControlled",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
     ]
     if not cfg.headed and os.environ.get("HERMES_TELEMOST_ENABLE_AUDIO_OUTPUT") != "1":
         chrome_args.append("--disable-audio-output")
@@ -436,6 +684,7 @@ def run_bot() -> int:
     }
     if cfg.auth_state and Path(cfg.auth_state).is_file():
         context_args["storage_state"] = cfg.auth_state
+        _log(f"Using saved auth storage_state: {cfg.auth_state}")
 
     try:
         with sync_playwright() as pw:
@@ -446,20 +695,26 @@ def run_bot() -> int:
             chrom_exe = find_chromium_executable()
             if chrom_exe:
                 launch_kw["executable_path"] = chrom_exe
+            _log(f"Launching Chromium executable={chrom_exe or 'bundled'} headless={not cfg.headed}")
             browser = pw.chromium.launch(**launch_kw)
             context = browser.new_context(**context_args)
             context.add_init_script(build_webrtc_init_script(cfg.guest_name))
             page = context.new_page()
+            _log(f"Navigating to {cfg.url}")
             try:
                 page.goto(cfg.url, wait_until="domcontentloaded", timeout=35_000)
             except Exception as exc:
+                _log(f"ERROR: navigate failed: {exc}")
                 state.set(error=f"navigate failed: {exc}", exited=True)
                 utt_queue.put(None)
                 worker.join(timeout=5)
                 return 4
 
+            _log("DOM content loaded; starting pre-join flow")
             state.set(joinAttemptedAt=time.time())
-            _join_telemost(page, cfg.guest_name, state)
+            admitted_frame = _join_telemost(page, cfg.guest_name, state, stop_flag=stop_flag, out_dir=cfg.out_dir)
+            joined_in_child_frame = bool(admitted_frame is not None and _is_call_child_frame(page, admitted_frame))
+            missing_child_frame_ticks = 0
 
             deadline = (time.time() + cfg.duration_s) if cfg.duration_s else None
             lobby_deadline = time.time() + cfg.lobby_timeout
@@ -470,29 +725,51 @@ def run_bot() -> int:
             while not _stop_requested(stop_flag, cfg.out_dir):
                 now = time.time()
                 if deadline and now >= deadline:
+                    _log("Max meeting duration reached; leaving")
                     state.set(leaveReason="duration_expired")
                     break
 
                 if (now - last_state_probe) >= 2.0:
                     last_state_probe = now
                     if page.is_closed():
+                        _log("Browser page closed")
                         state.set(leaveReason="page_closed")
                         break
+                    live_frames = _all_live_frames(page)
+                    call_frames = _candidate_call_frames(page)
                     if not state.get("inCall"):
-                        in_lobby = _visible(page.get_by_text(_LOBBY_RE)) is not None
-                        if not in_lobby and bool(_quiet(page.evaluate, _ADMISSION_PROBE_JS)):
-                            _mute_prejoin_av(page)
+                        in_lobby = _frames_have_text(call_frames or live_frames, _LOBBY_RE)
+                        admitted_now = None if in_lobby else _probe_in_call(page)
+                        if admitted_now is not None:
+                            _mute_prejoin_av(admitted_now)
+                            joined_in_child_frame = _is_call_child_frame(page, admitted_now)
                             state.set(inCall=True, lobbyWaiting=False, joinedAt=now)
-                        elif _visible(page.get_by_text(_DENIED_RE)) is not None:
+                            _log(f"Admitted from lobby/post-join into frame {(getattr(admitted_now, 'url', '') or '')[:100]}")
+                        elif _frames_have_text(live_frames, _DENIED_RE):
+                            _log("Telemost refused connection or meeting does not exist")
                             state.set(error="Telemost refused or meeting not found", leaveReason="denied")
                             break
                         elif now > lobby_deadline:
+                            _log("Lobby timeout waiting for host admission")
                             state.set(error="Lobby timeout waiting for host admission", leaveReason="lobby_timeout")
                             break
                     else:
-                        if _visible(page.get_by_text(_ENDED_RE)) is not None:
+                        ended_banner = _frames_have_text(live_frames, _ENDED_RE) or any(
+                            bool(_quiet(fr.evaluate, _FEEDBACK_MODAL_PROBE_JS)) for fr in live_frames
+                        )
+                        if ended_banner:
+                            _log("Detected remote call end / feedback screen")
                             state.set(leaveReason="call_ended")
                             break
+                        if joined_in_child_frame:
+                            if not any(_is_call_child_frame(page, fr) for fr in call_frames):
+                                missing_child_frame_ticks += 1
+                                if missing_child_frame_ticks >= 2:
+                                    _log("Call child iframe detached; marking call_ended")
+                                    state.set(leaveReason="call_ended")
+                                    break
+                            else:
+                                missing_child_frame_ticks = 0
                         tracks_now = int(state.get("activeTracks") or 0)
                         if tracks_now > 0:
                             others_seen = True
@@ -500,23 +777,31 @@ def run_bot() -> int:
                         elif others_seen:
                             alone_since = alone_since or now
                             if (now - alone_since) >= _ALONE_GRACE_S:
+                                _log("Alone grace window elapsed; leaving call")
                                 state.set(leaveReason="alone")
                                 break
 
                 _drain_page_utterances(page, utt_queue, state, flush_first=False)
                 time.sleep(0.8)
 
+            if _stop_requested(stop_flag, cfg.out_dir) and not state.get("leaveReason"):
+                _log("Stop signal received; flushing audio tracks and leaving meeting")
+                state.set(leaveReason="stop_requested")
+
             # Flush any active mid-sentence audio on each participant's track before leaving
             _drain_page_utterances(page, utt_queue, state, flush_first=True)
-            _quiet(page.evaluate, _LEAVE_CLICK_JS)
+            _click_leave(page)
+            time.sleep(0.5)
             _quiet(context.close)
             _quiet(browser.close)
 
             utt_queue.put(None)
             worker.join(timeout=45.0)
             state.set(inCall=False, utterancesPending=0, participantWavs=archive.summary(), exited=True)
+            _log(f"Bot exited cleanly (transcriptLines={state.get('transcriptLines')})")
             return 0
     except Exception as exc:
+        _log(f"UNHANDLED ERROR: {exc}\n{traceback.format_exc()}")
         utt_queue.put(None)
         worker.join(timeout=10.0)
         state.set(error=f"unhandled: {exc}", exited=True)

@@ -59,7 +59,7 @@ def _write_active(data: dict[str, Any]) -> None:
 
 
 def _bot_argv() -> list[str]:
-    return [sys.executable, "-P", "-c", _BOT_BOOTSTRAP, str(Path(__file__).resolve().parent)]
+    return [sys.executable, "-u", "-P", "-c", _BOT_BOOTSTRAP, str(Path(__file__).resolve().parent)]
 
 
 def _pid_fingerprint(pid: int) -> Optional[int]:
@@ -146,6 +146,7 @@ def start(
         k: os.environ[k] for k in _PASSTHROUGH_ENV_KEYS if os.environ.get(k)
     }
     env["HERMES_HOME"] = str(get_hermes_home())
+    env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     env["HERMES_TELEMOST_URL"] = url
@@ -208,14 +209,15 @@ def status() -> dict[str, Any]:
         bot_status = {}
     return {
         "ok": True,
+        **bot_status,
         "alive": alive,
         "pid": pid,
+        "botPid": bot_status.get("pid", pid),
         "meetingId": active.get("meeting_id"),
         "url": active.get("url"),
         "startedAt": active.get("started_at"),
         "outDir": active.get("out_dir"),
         "sessionId": active.get("session_id"),
-        **bot_status,
     }
 
 

@@ -233,3 +233,240 @@ def test_windows_process_manager_stop_signal_file(tmp_path: Path):
     assert res["ok"] is True
     assert seen_signal_content == ["agent leave"]
     assert pm._read_active() is None
+
+
+def test_join_button_regex_excludes_bare_login_and_matches_conference_join():
+    # Bare 'Войти' in Yandex 360 global header / login card must NEVER match
+    assert not bot._JOIN_BTN_RE.search("Войти")
+    assert not bot._JOIN_BTN_RE.search("Войти в аккаунт")
+    assert not bot._JOIN_BTN_RE.search("Войти с Яндекс ID")
+    # Explicit conference join labels must match
+    assert bot._JOIN_BTN_RE.search("Подключиться")
+    assert bot._JOIN_BTN_RE.search("Подключиться к встрече")
+    assert bot._JOIN_BTN_RE.search("Войти на встречу")
+    assert bot._JOIN_BTN_RE.search("Присоединиться")
+    assert bot._JOIN_BTN_RE.search("Присоединиться к встрече")
+    assert bot._JOIN_BTN_RE.search("Join meeting")
+
+
+def test_multiframe_candidate_selection_and_drain_aggregation(tmp_path: Path):
+    import base64
+    import queue
+
+    pcm = _make_tone_pcm(440.0, 0.3)
+    b64 = base64.b64encode(pcm).decode("ascii")
+    flushed_frames: list[str] = []
+
+    def _make_frame(url: str, *, is_wrapper: bool = False, in_call: bool = False, leave_id: str | None = None, drain_payload=None):
+        fr = MagicMock()
+        fr.url = url
+        fr.is_detached.return_value = False
+
+        def _eval(script: str):
+            if script == bot._WRAPPER_SHELL_PROBE_JS:
+                return is_wrapper
+            if script == bot._ADMISSION_PROBE_JS:
+                return in_call
+            if script == bot._LEAVE_CLICK_JS:
+                return leave_id
+            if "__hermesTelemostFlushAll" in script:
+                flushed_frames.append(url)
+                return 1
+            if "__hermesTelemostDrain" in script:
+                return drain_payload
+            return None
+
+        fr.evaluate.side_effect = _eval
+        return fr
+
+    wrapper_fr = _make_frame(
+        "https://telemost.yandex.ru/j/26989886971400",
+        is_wrapper=True,
+        in_call=False,
+        leave_id=None,
+        drain_payload={"utterances": [], "activeTracks": 0, "participants": []},
+    )
+    metric_fr = _make_frame(
+        "https://mc.yandex.ru/watch/3",
+        is_wrapper=False,
+        in_call=False,
+        drain_payload=None,
+    )
+    call_fr = _make_frame(
+        "https://telemost.yandex.ru/private-join/26989886971400?preview_theme=light",
+        is_wrapper=False,
+        in_call=True,
+        leave_id="end-call-alt-button",
+        drain_payload={
+            "utterances": [{
+                "seq": 1,
+                "speaker": "Гость",
+                "trackId": "4efbb4b3",
+                "startMs": 1000,
+                "endMs": 1800,
+                "sampleRate": 16000,
+                "pcmBase64": b64,
+            }],
+            "activeTracks": 2,
+            "participants": ["Гость"],
+        },
+    )
+
+    page = MagicMock()
+    page.main_frame = wrapper_fr
+    # Before /private-join/ mounts, neither Yandex 360 wrapper nor analytics child iframe is treated as call frame
+    page.frames = [wrapper_fr, metric_fr]
+    assert bot._candidate_call_frames(page) == []
+    assert bot._probe_in_call(page) is None
+
+    # Once /private-join/ iframe mounts, it is selected exclusively for admission, leave, and audio draining
+    page.frames = [wrapper_fr, metric_fr, call_fr]
+    assert bot._candidate_call_frames(page) == [call_fr]
+    assert bot._probe_in_call(page) is call_fr
+    assert bot._click_leave(page) == "end-call-alt-button"
+
+    state = bot.BotState(tmp_path / "tm-multi", "tm-26989886971400", wrapper_fr.url)
+    utt_q: queue.Queue = queue.Queue()
+    bot._drain_page_utterances(page, utt_q, state, flush_first=True)
+
+    assert call_fr.url in flushed_frames
+    assert state.get("activeTracks") == 2
+    assert state.get("participants") == ["Гость"]
+    assert utt_q.qsize() == 1
+    job = utt_q.get_nowait()
+    assert job["speaker"] == "Гость"
+    assert job["pcm_bytes"] == pcm
+
+
+def test_unbuffered_bot_launch_and_goloom_webrtc_hooks():
+    assert "-u" in pm._bot_argv()
+    js = build_webrtc_init_script("Hermes Agent")
+    assert "tr.direction === 'sendonly'" in js
+    assert "GoloomParticipantsRenderer" in js
+    assert "obj.meta.name" in js
+    assert "remotePeers.size === 1" in js
+
+
+def test_playwright_wrapper_shell_and_private_join_iframe_flow(tmp_path: Path):
+    from playwright.sync_api import sync_playwright
+
+    wrapper_clicks = {"login": 0, "wrapper_hangup": 0, "continue": 0}
+    iframe_events = {"mic_clicks": 0, "cam_clicks": 0, "join_clicks": 0, "leave_clicks": 0}
+
+    iframe_html = """<!doctype html><html><body>
+      <div data-testid="call-content">
+        <div id="prejoin" data-testid="join-call-screen">
+          <div>Ваше имя на встрече</div>
+          <input type="text" data-testid="orb-textinput-input" value="Гость" />
+          <button data-testid="turn-off-mic-button" aria-label="Выключить микрофон"
+                  onclick="window.__onMic(this)"></button>
+          <button data-testid="turn-off-camera-button" aria-label="Выключить камеру"
+                  onclick="window.__onCam(this)"></button>
+          <button data-testid="enter-conference-button" onclick="window.__onJoin()">Подключиться</button>
+        </div>
+        <div id="incall" style="display:none">
+          <div class="GoloomParticipantsRenderer">
+            <div class="item selfView_123">Hermes Bot</div>
+            <div class="item">Гость</div>
+          </div>
+          <button data-testid="participants-button" aria-label="Участники">Участники 2</button>
+          <button data-testid="end-call-alt-button" aria-label="Выйти из встречи"
+                  onclick="window.__onLeave()"></button>
+        </div>
+      </div>
+      <script>
+        window.__onMic = (btn) => {
+          window.__notify('mic');
+          btn.setAttribute('aria-label', 'Включить микрофон');
+        };
+        window.__onCam = (btn) => {
+          window.__notify('cam');
+          btn.setAttribute('aria-label', 'Включить камеру');
+        };
+        window.__onJoin = () => {
+          window.__notify('join');
+          document.getElementById('prejoin').style.display = 'none';
+          document.getElementById('incall').style.display = 'block';
+        };
+        window.__onLeave = () => {
+          window.__notify('leave');
+        };
+      </script>
+    </body></html>"""
+
+    wrapper_html = """<!doctype html><html><body>
+      <div data-testid="orb-global-bar">
+        <button data-testid="orb-global-bar-login-button" aria-label="Войти"
+                onclick="window.__notifyWrapper('login')"></button>
+      </div>
+      <div>
+        <button data-testid="orb-button" aria-label="Завершить звонок"
+                onclick="window.__notifyWrapper('wrapper_hangup')"></button>
+        <button data-testid="orb-button" onclick="window.__notifyWrapper('login')">Войти</button>
+      </div>
+      <button id="cont-btn" onclick="window.__openIframe()">Продолжить в браузере</button>
+      <div id="frame-slot"></div>
+      <script>
+        window.__openIframe = () => {
+          window.__notifyWrapper('continue');
+          document.getElementById('cont-btn').style.display = 'none';
+          const ifr = document.createElement('iframe');
+          ifr.src = 'https://telemost.yandex.ru/private-join/26989886971400?preview_theme=light';
+          ifr.style.width = '800px';
+          ifr.style.height = '600px';
+          document.getElementById('frame-slot').appendChild(ifr);
+        };
+      </script>
+    </body></html>"""
+
+    launch_kw: dict = {"headless": True, "args": ["--disable-audio-output"]}
+    chrom = bot.find_chromium_executable()
+    if chrom:
+        launch_kw["executable_path"] = chrom
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(**launch_kw)
+        ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+        ctx.add_init_script(build_webrtc_init_script("Hermes Bot"))
+        page = ctx.new_page()
+        page.expose_function("__notifyWrapper", lambda k: wrapper_clicks.__setitem__(k, wrapper_clicks[k] + 1))
+        page.expose_function("__notify", lambda k: iframe_events.__setitem__(f"{k}_clicks", iframe_events[f"{k}_clicks"] + 1))
+
+        page.route(
+            "https://telemost.yandex.ru/j/26989886971400",
+            lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=wrapper_html),
+        )
+        page.route(
+            "https://telemost.yandex.ru/private-join/**",
+            lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=iframe_html),
+        )
+
+        page.goto("https://telemost.yandex.ru/j/26989886971400", wait_until="domcontentloaded")
+        assert bot._probe_in_call(page) is None
+
+        state = bot.BotState(tmp_path / "tm-pw", "tm-26989886971400", "https://telemost.yandex.ru/j/26989886971400")
+        admitted = bot._join_telemost(page, "Hermes Bot", state, timeout=15.0)
+        assert admitted is not None
+        assert "/private-join/" in admitted.url
+        assert state.get("inCall") is True
+        # Must never click Yandex 360 login ('Войти') or wrapper shell 'Завершить звонок'
+        assert wrapper_clicks["login"] == 0
+        assert wrapper_clicks["wrapper_hangup"] == 0
+        assert wrapper_clicks["continue"] == 1
+        # Must mute mic & camera exactly once (and not toggle back on after admission)
+        assert iframe_events["mic_clicks"] == 1
+        assert iframe_events["cam_clicks"] == 1
+        assert iframe_events["join_clicks"] == 1
+
+        # Verify WebRTC drain scans GoloomParticipantsRenderer inside child iframe & ignores selfView
+        import queue
+        utt_q: queue.Queue = queue.Queue()
+        bot._drain_page_utterances(page, utt_q, state, flush_first=True)
+        assert state.get("participants") == ["Гость"]
+
+        # Verify clean leave clicks end-call-alt-button inside /private-join/ iframe, not wrapper shell
+        left_btn = bot._click_leave(page)
+        assert left_btn == "end-call-alt-button"
+        assert iframe_events["leave_clicks"] == 1
+        assert wrapper_clicks["wrapper_hangup"] == 0
+        browser.close()

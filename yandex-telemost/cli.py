@@ -36,6 +36,7 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     p["join"].add_argument("--language", default="ru", help="STT language hint (default: ru)")
     p["join"].add_argument("--headed", action="store_true", help="Show Chromium window")
     p["join"].add_argument("--no-save-wavs", action="store_true", help="Do not keep per-speaker WAV archives")
+    p["join"].add_argument("--use-saved-auth", action="store_true", help="Join with saved Yandex session instead of guest")
     p["transcript"].add_argument("--last", type=int, default=None)
     p["transcript"].add_argument("--format", choices=("dialogue", "markdown", "segments"), default="dialogue")
     p["transcript"].add_argument("--speaker", default=None)
@@ -145,6 +146,7 @@ def _cmd_join(args: argparse.Namespace) -> int:
     if not is_safe_telemost_url(args.url):
         print(f"refusing: not a valid Yandex Telemost URL: {args.url}")
         return 2
+    use_auth = bool(getattr(args, "use_saved_auth", False))
     auth = pm.auth_state_path()
     res = pm.start(
         url=args.url,
@@ -153,7 +155,7 @@ def _cmd_join(args: argparse.Namespace) -> int:
         duration=args.duration,
         language=args.language,
         save_participant_wavs=not bool(args.no_save_wavs),
-        auth_state=str(auth) if auth.is_file() else None,
+        auth_state=str(auth) if (use_auth and auth.is_file()) else None,
     )
     return _print_json(res)
 

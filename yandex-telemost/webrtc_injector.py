@@ -29,6 +29,11 @@ _WEBRTC_TEMPLATE = r"""
   if (window.__hermesTelemostInstalled) return;
   window.__hermesTelemostInstalled = true;
 
+  try {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+  } catch (_e) {}
+
   const BOT_NAME = (__HERMES_BOT_GUEST_NAME__ || 'Hermes Agent').trim().toLowerCase();
   const SAMPLE_RATE = 16000;
   const FRAME_SIZE = 4096; // ~256ms at 16kHz
@@ -42,6 +47,7 @@ _WEBRTC_TEMPLATE = r"""
 
   const state = {
     seq: 0,
+    pcs: [],
     localTrackIds: new Set(),
     capturedTracks: new Map(), // track.id -> TrackRecorder
     utteranceQueue: [],
@@ -50,6 +56,7 @@ _WEBRTC_TEMPLATE = r"""
     trackNames: new Map(),     // trackId -> name
     midNames: new Map(),       // mid -> name
     ssrcNames: new Map(),      // String(ssrc) -> name
+    domParticipants: new Set(),
     fallbackOrder: new Map(),  // stable key -> 'Участник N'
     fallbackCounter: 0,
     activeDomSpeakers: [],     // [{name, ts}]
@@ -65,8 +72,8 @@ _WEBRTC_TEMPLATE = r"""
     if (low === BOT_NAME || low === 'вы' || low === 'you' || low.includes('(вы)') || low.includes('(you)')) {
       return '';
     }
-    // Ignore generic UI button/status words
-    if (/^(подключиться|микрофон|камера|чат|участники|ещё|еще|настройки|выйти|завершить)$/i.test(s)) {
+    // Ignore generic Telemost / Yandex 360 UI button/status words and pre-join labels
+    if (/^(подключиться|подключение\.{0,3}|подключение…|ваше имя на встрече|групповой звонок|микрофон|камера|чат|демонстрация|участники(?:\s*\d+)?|ещё|еще|настройки|выйти|выйти из встречи|завершить|завершить звонок|оцените качество связи|отправить|войти|войдите в аккаунт|пригласить на встречу|поднять руку)$/i.test(s)) {
       return '';
     }
     return s;
@@ -133,7 +140,38 @@ _WEBRTC_TEMPLATE = r"""
     };
   }
 
-  // 2. Passive WebSocket signaling sniffer for Yandex Telemost participant metadata
+  // 2. Passive WebSocket / SDP / DataChannel signaling sniffer for Yandex Telemost (Goloom)
+  function indexSdpMetadata(sdp) {
+    if (typeof sdp !== 'string' || sdp.length < 20) return;
+    const sections = sdp.split(/\r?\nm=/);
+    for (let i = 1; i < sections.length; i++) {
+      const sec = sections[i];
+      if (!sec.startsWith('audio ')) continue;
+      const midMatch = sec.match(/(?:^|\r?\n)a=mid:([^\r\n]+)/);
+      const mid = midMatch ? midMatch[1].trim() : '';
+      const msidMatch = sec.match(/(?:^|\r?\n)a=msid:([^\s\r\n]+)(?:\s+([^\r\n]+))?/);
+      const streamId = msidMatch ? msidMatch[1].trim() : '';
+      const trackId = (msidMatch && msidMatch[2]) ? msidMatch[2].trim() : '';
+      let mappedName = (streamId && state.peerNames.get(streamId)) || (streamId && state.streamNames.get(streamId)) || '';
+      const ssrcRe = /(?:^|\r?\n)a=ssrc:(\d+)\s+(cname|msid):([^\s\r\n]+)/g;
+      let m;
+      while ((m = ssrcRe.exec(sec)) !== null) {
+        const ssrc = m[1];
+        const token = m[3];
+        const peerNm = state.peerNames.get(token) || state.streamNames.get(token) || mappedName;
+        if (peerNm) {
+          mappedName = peerNm;
+          state.ssrcNames.set(ssrc, peerNm);
+        }
+      }
+      if (mappedName) {
+        if (mid) state.midNames.set(mid, mappedName);
+        if (streamId) state.streamNames.set(streamId, mappedName);
+        if (trackId) state.trackNames.set(trackId, mappedName);
+      }
+    }
+  }
+
   function indexSignalingObject(obj, inheritedName, depth) {
     if (!obj || typeof obj !== 'object' || depth > 9) return;
     if (Array.isArray(obj)) {
@@ -142,16 +180,24 @@ _WEBRTC_TEMPLATE = r"""
       }
       return;
     }
+    if (typeof obj.sdp === 'string') {
+      indexSdpMetadata(obj.sdp);
+    }
+    const peerId = obj.peerId || obj.peer_id || obj.participantId || obj.participant_id || obj.endpointId || obj.sourceId || obj.userId || obj.id;
     const candidateRaw =
       obj.displayName || obj.display_name || obj.fullName || obj.full_name ||
       obj.userName || obj.user_name || obj.participantName || obj.speakerName ||
-      (typeof obj.name === 'string' && (obj.peerId || obj.participantId || obj.userId || obj.uid || obj.ssrc || obj.streams || obj.tracks || obj.userInfo) ? obj.name : '') ||
+      (obj.meta && (obj.meta.displayName || obj.meta.name || obj.meta.fullName)) ||
+      (typeof obj.name === 'string' && (obj.role || obj.peerId || obj.participantId || obj.userId || obj.uid || obj.ssrc || obj.streams || obj.tracks || obj.userInfo) ? obj.name : '') ||
       (obj.userInfo && (obj.userInfo.displayName || obj.userInfo.name || obj.userInfo.fullName)) ||
       (obj.user && (obj.user.displayName || obj.user.name));
-    const name = cleanName(candidateRaw) || inheritedName || '';
+    const directName = cleanName(candidateRaw);
+    const knownPeerName = (!directName && peerId && (typeof peerId === 'string' || typeof peerId === 'number'))
+      ? (state.peerNames.get(String(peerId)) || '')
+      : '';
+    const name = directName || knownPeerName || inheritedName || '';
 
     if (name) {
-      const peerId = obj.peerId || obj.peer_id || obj.participantId || obj.participant_id || obj.endpointId || obj.id;
       if (peerId && (typeof peerId === 'string' || typeof peerId === 'number')) {
         state.peerNames.set(String(peerId), name);
       }
@@ -163,9 +209,11 @@ _WEBRTC_TEMPLATE = r"""
       if (trackId && typeof trackId === 'string') {
         state.trackNames.set(trackId, name);
       }
-      const mid = obj.mid !== undefined ? obj.mid : obj.audioMid;
+      const mid = obj.mid !== undefined ? obj.mid : (obj.audioMid !== undefined ? obj.audioMid : (obj.audioSlot || obj.slot));
       if (mid !== undefined && mid !== null && String(mid) !== '') {
-        state.midNames.set(String(mid), name);
+        const midStr = String(mid);
+        state.midNames.set(midStr, name);
+        if (!midStr.startsWith('audio_')) state.midNames.set('audio_' + midStr, name);
       }
       const ssrcs = [];
       if (obj.ssrc !== undefined && obj.ssrc !== null) ssrcs.push(obj.ssrc);
@@ -211,11 +259,17 @@ _WEBRTC_TEMPLATE = r"""
   // 3. DOM tile & active-speaker scanner
   function extractTileName(el) {
     let cur = el;
-    for (let d = 0; cur && d < 8 && cur !== document.body; d++, cur = cur.parentElement) {
+    for (let d = 0; cur && d < 7; d++, cur = cur.parentElement) {
+      if (cur === document.body || cur === document.documentElement) break;
+      const cls = String(cur.className || '');
+      const tid = (cur.getAttribute && (cur.getAttribute('data-testid') || cur.getAttribute('data-test-id'))) || '';
+      if (/selfView/i.test(cls)) return '';
+      if (/GoloomParticipantsRenderer/i.test(cls) || tid === 'call-content' || tid === 'join-call-screen') break;
+      if (cur.querySelectorAll && cur.querySelectorAll('video').length > 1) break;
       const aria = cleanName(cur.getAttribute && (cur.getAttribute('aria-label') || cur.getAttribute('data-participant-name') || cur.getAttribute('title') || ''));
       if (aria && aria.length <= 50) return aria;
       const nameNode = cur.querySelector && cur.querySelector(
-        '[data-test-id*="name" i], [class*="ParticipantName" i], [class*="peerName" i], ' +
+        '[data-testid*="name" i], [data-test-id*="name" i], [class*="ParticipantName" i], [class*="peerName" i], ' +
         '[class*="userName" i], [class*="displayName" i], [class*="Title" i], [class*="name" i]'
       );
       if (nameNode && nameNode.innerText) {
@@ -228,6 +282,21 @@ _WEBRTC_TEMPLATE = r"""
 
   function scanDomParticipants() {
     try {
+      state.pcs.forEach((pc) => {
+        try {
+          if (pc.connectionState === 'closed') return;
+          if (pc.remoteDescription && pc.remoteDescription.sdp) indexSdpMetadata(pc.remoteDescription.sdp);
+          const trs = pc.getTransceivers ? pc.getTransceivers() : [];
+          trs.forEach((tr) => {
+            if (!tr || tr.direction === 'sendonly' || tr.currentDirection === 'sendonly' || tr.currentDirection === 'stopped') return;
+            const recvr = tr.receiver;
+            const trk = recvr && recvr.track;
+            if (trk && trk.kind === 'audio' && trk.readyState === 'live') {
+              attachTrackRecorder(trk, null, recvr, tr);
+            }
+          });
+        } catch (_e) {}
+      });
       const mediaEls = document.querySelectorAll('video, audio');
       mediaEls.forEach((el) => {
         if (el._hermesInternalSink || (el.hasAttribute && el.hasAttribute('data-hermes-sink'))) return;
@@ -241,10 +310,22 @@ _WEBRTC_TEMPLATE = r"""
           }
         }
       });
+      const now = Date.now();
+      const gridTiles = document.querySelectorAll('.GoloomParticipantsRenderer > *');
+      gridTiles.forEach((tile) => {
+        const cls = String(tile.className || '');
+        if (/selfView/i.test(cls)) return;
+        const nm = extractTileName(tile) || cleanName((tile.innerText || '').split(/\r?\n/)[0]);
+        if (nm) {
+          state.domParticipants.add(nm);
+          if (/speaking|activeSpeaker|talking|voice/i.test(cls) || (tile.querySelector && tile.querySelector('[class*="speaking" i], [class*="talking" i], [class*="voice" i]'))) {
+            state.activeDomSpeakers.push({ name: nm, ts: now });
+          }
+        }
+      });
       const speakingEls = document.querySelectorAll(
         '[class*="speaking" i], [class*="activeSpeaker" i], [class*="talking" i], [data-speaking="true"]'
       );
-      const now = Date.now();
       speakingEls.forEach((el) => {
         const nm = extractTileName(el) || cleanName((el.innerText || '').split(/\r?\n/)[0]);
         if (nm) state.activeDomSpeakers.push({ name: nm, ts: now });
@@ -359,6 +440,14 @@ _WEBRTC_TEMPLATE = r"""
     );
     if (recent.size === 1) {
       return { name: Array.from(recent)[0], ssrc: activeSsrc };
+    }
+
+    // 4b. Unambiguous single remote participant in room (1-on-1 call with bot)
+    const remotePeers = new Set();
+    state.peerNames.forEach((v) => { if (cleanName(v)) remotePeers.add(v); });
+    state.domParticipants.forEach((v) => { if (cleanName(v)) remotePeers.add(v); });
+    if (remotePeers.size === 1) {
+      return { name: Array.from(remotePeers)[0], ssrc: activeSsrc };
     }
 
     // 5. Stable deterministic participant label per SSRC / stream / track
@@ -547,12 +636,33 @@ _WEBRTC_TEMPLATE = r"""
   if (OrigPC) {
     function WrappedRTCPeerConnection(...args) {
       const pc = new OrigPC(...args);
+      state.pcs.push(pc);
       pc.addEventListener('track', (ev) => {
         try {
           if (ev.track && ev.track.kind === 'audio') {
+            const tr = ev.transceiver;
+            if (tr && (tr.direction === 'sendonly' || tr.currentDirection === 'sendonly')) return;
             const stream = (ev.streams && ev.streams[0]) || null;
-            attachTrackRecorder(ev.track, stream, ev.receiver || null, ev.transceiver || null);
+            attachTrackRecorder(ev.track, stream, ev.receiver || null, tr || null);
           }
+        } catch (_e) {}
+      });
+      pc.addEventListener('datachannel', (ev) => {
+        try {
+          const ch = ev.channel;
+          if (!ch) return;
+          ch.addEventListener('message', (mev) => {
+            try {
+              let raw = typeof mev.data === 'string' ? mev.data : '';
+              if (!raw && mev.data instanceof ArrayBuffer && mev.data.byteLength < 500000) {
+                raw = new TextDecoder().decode(new Uint8Array(mev.data));
+              }
+              if (raw && raw.length > 2) {
+                const c0 = raw.charCodeAt(0);
+                if (c0 === 123 || c0 === 91) indexSignalingObject(JSON.parse(raw), '', 0);
+              }
+            } catch (_e) {}
+          });
         } catch (_e) {}
       });
       return pc;
@@ -607,15 +717,19 @@ _WEBRTC_TEMPLATE = r"""
     const utterances = state.utteranceQueue.slice();
     state.utteranceQueue = [];
     const participants = new Set();
-    state.peerNames.forEach((v) => participants.add(v));
-    state.streamNames.forEach((v) => participants.add(v));
-    state.trackNames.forEach((v) => participants.add(v));
+    const addPart = (v) => { const c = cleanName(v); if (c) participants.add(c); };
+    state.peerNames.forEach(addPart);
+    state.streamNames.forEach(addPart);
+    state.trackNames.forEach(addPart);
+    state.domParticipants.forEach(addPart);
+    let liveTracks = 0;
     state.capturedTracks.forEach((rec) => {
-      if (rec.lastSpeaker) participants.add(rec.lastSpeaker);
+      if (rec.track && rec.track.readyState === 'live') liveTracks += 1;
+      if (rec.lastSpeaker) addPart(rec.lastSpeaker);
     });
     return {
       utterances,
-      activeTracks: state.capturedTracks.size,
+      activeTracks: liveTracks,
       participants: Array.from(participants),
     };
   };
