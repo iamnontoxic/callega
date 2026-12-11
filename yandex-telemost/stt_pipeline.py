@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import wave
@@ -29,14 +31,34 @@ def sanitize_speaker_filename(speaker: str) -> str:
     return (cleaned[:60] or "Unknown")
 
 
+def pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
+    """Pack raw s16le mono PCM bytes into an in-memory RIFF WAV buffer (zero disk I/O)."""
+    if len(pcm_bytes) % 2:
+        pcm_bytes = pcm_bytes[:-1]
+    data_len = len(pcm_bytes)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_len,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        sample_rate,
+        sample_rate * 2,
+        2,
+        16,
+        b"data",
+        data_len,
+    )
+    return header + pcm_bytes
+
+
 def write_pcm_to_wav(wav_path: Path, pcm_bytes: bytes, sample_rate: int = 16000) -> Path:
     """Write raw s16le mono PCM bytes into a complete RIFF WAV file."""
     wav_path.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(wav_path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(pcm_bytes)
+    wav_path.write_bytes(pcm_to_wav_bytes(pcm_bytes, sample_rate=sample_rate))
     return wav_path
 
 
@@ -104,14 +126,74 @@ class ParticipantAudioArchive:
             }
 
 
-def _multipart_transcribe_http(
-    wav_path: Path,
+_HTTP_TLS = threading.local()
+
+
+def _http_post_keepalive(
+    url: str,
+    body: bytes,
+    headers: dict[str, str],
+    timeout: float,
+) -> tuple[int, bytes]:
+    """Reuse per-thread HTTP(S) keep-alive connections for low-latency local STT & postprocessor calls."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = (parsed.scheme or "http").lower()
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    pool: dict[tuple[str, str, int], http.client.HTTPConnection] = getattr(_HTTP_TLS, "pool", None) or {}
+    _HTTP_TLS.pool = pool
+    key = (scheme, host, port)
+    req_headers = dict(headers)
+    req_headers["Content-Length"] = str(len(body))
+    req_headers.setdefault("Connection", "keep-alive")
+
+    for attempt in range(2):
+        conn = pool.get(key)
+        try:
+            if conn is None:
+                conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+                conn = conn_cls(host, port, timeout=timeout)
+                pool[key] = conn
+            else:
+                conn.timeout = timeout
+            conn.request("POST", path, body=body, headers=req_headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            status = resp.status
+            if resp.will_close:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                pool.pop(key, None)
+            if status >= 400:
+                msg = data.decode("utf-8", errors="replace")[:400]
+                raise urllib.error.HTTPError(url, status, f"HTTP {status}: {msg}", resp.headers, None)
+            return status, data
+        except urllib.error.HTTPError:
+            raise
+        except Exception:
+            old = pool.pop(key, None)
+            if old is not None:
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            if attempt == 1:
+                raise
+    raise RuntimeError(f"HTTP POST failed for {url}")
+
+
+def _multipart_transcribe_wav_bytes(
+    wav_bytes: bytes,
+    filename: str,
     url: str,
     model: str = "gigaam-v4",
     language: str = "",
     timeout: float = 60.0,
 ) -> str:
-    """POST *wav_path* to an OpenAI-compatible ``/v1/audio/transcriptions`` endpoint via stdlib."""
+    """POST in-memory *wav_bytes* to an OpenAI-compatible ``/v1/audio/transcriptions`` endpoint."""
     boundary = f"----HermesTelemost{uuid.uuid4().hex}"
     parts: list[bytes] = []
 
@@ -129,10 +211,9 @@ def _multipart_transcribe_http(
     if language and not eff_model.lower().startswith("gigaam"):
         _add_field("language", language)
 
-    wav_bytes = wav_path.read_bytes()
     parts.append(
         f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="file"; filename="{wav_path.name}"\r\n'
+        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
         f"Content-Type: audio/wav\r\n\r\n".encode("utf-8")
         + wav_bytes
         + b"\r\n"
@@ -140,18 +221,16 @@ def _multipart_transcribe_http(
     parts.append(f"--{boundary}--\r\n".encode("utf-8"))
     body = b"".join(parts)
 
-    req = urllib.request.Request(
+    _status, resp_bytes = _http_post_keepalive(
         url,
-        data=body,
-        method="POST",
+        body,
         headers={
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             "Accept": "application/json, text/plain",
         },
+        timeout=timeout,
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace").strip()
+    raw = resp_bytes.decode("utf-8", errors="replace").strip()
     if raw.startswith("{"):
         try:
             parsed = json.loads(raw)
@@ -160,6 +239,24 @@ def _multipart_transcribe_http(
         except ValueError:
             pass
     return raw
+
+
+def _multipart_transcribe_http(
+    wav_path: Path,
+    url: str,
+    model: str = "gigaam-v4",
+    language: str = "",
+    timeout: float = 60.0,
+) -> str:
+    """POST *wav_path* to an OpenAI-compatible ``/v1/audio/transcriptions`` endpoint via stdlib."""
+    return _multipart_transcribe_wav_bytes(
+        wav_path.read_bytes(),
+        filename=wav_path.name,
+        url=url,
+        model=model,
+        language=language,
+        timeout=timeout,
+    )
 
 
 def _postprocess_text(
@@ -176,19 +273,17 @@ def _postprocess_text(
         return raw_text
     try:
         payload = json.dumps({"text": raw_text, "lang": lang or "ru"}, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
+        status, resp_bytes = _http_post_keepalive(
             postprocess_url,
-            data=payload,
+            payload,
             headers={"Content-Type": "application/json; charset=utf-8"},
-            method="POST",
+            timeout=timeout,
         )
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=timeout) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                polished = data.get("text") if isinstance(data, dict) else None
-                if isinstance(polished, str) and polished.strip():
-                    return polished.strip()
+        if status == 200:
+            data = json.loads(resp_bytes.decode("utf-8", errors="replace"))
+            polished = data.get("text") if isinstance(data, dict) else None
+            if isinstance(polished, str) and polished.strip():
+                return polished.strip()
     except Exception:
         pass
     return raw_text
@@ -249,6 +344,22 @@ class SttTranscriber:
     def transcribe_pcm(self, pcm_bytes: bytes, *, sample_rate: int = 16000, tmp_dir: Optional[Path] = None) -> str:
         if not pcm_bytes or len(pcm_bytes) < int(sample_rate * 2 * 0.2):
             return ""
+        if self._custom_fn is None and self.stt_url:
+            try:
+                wav_bytes = pcm_to_wav_bytes(pcm_bytes, sample_rate=sample_rate)
+                text = _multipart_transcribe_wav_bytes(
+                    wav_bytes,
+                    filename="utterance.wav",
+                    url=self.stt_url,
+                    model=self.stt_model,
+                    language=self.language,
+                )
+                if text and (not self.language or self.language.lower().startswith("ru")):
+                    text = _postprocess_text(text, self.postprocess_url, lang="ru")
+                self.last_backend = f"http:{self.stt_model}"
+                return self._clean(text)
+            except Exception:
+                pass
         with tempfile.TemporaryDirectory(prefix="tm-utt-", dir=str(tmp_dir) if tmp_dir else None) as td:
             wav_path = write_pcm_to_wav(Path(td) / "utterance.wav", pcm_bytes, sample_rate=sample_rate)
             return self.transcribe_wav(wav_path)

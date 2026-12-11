@@ -620,6 +620,8 @@ def run_bot() -> int:
         return 3
 
     utt_queue: queue.Queue[Optional[dict[str, Any]]] = queue.Queue()
+    stt_counter_lock = threading.Lock()
+    transcribed_count = [0]
 
     def _stt_worker() -> None:
         while True:
@@ -648,8 +650,12 @@ def run_bot() -> int:
                     )
                     turns_total = store.add_segment(seg, archive_summary=archive.summary())
                     _log(f"STT [{job['speaker']}] ({transcriber.last_backend}): {text}")
+                with stt_counter_lock:
+                    if text:
+                        transcribed_count[0] += 1
+                    cur_transcribed = transcribed_count[0]
                 state.set(
-                    utterancesTranscribed=int(state.get("utterancesTranscribed") or 0) + (1 if text else 0),
+                    utterancesTranscribed=cur_transcribed,
                     utterancesPending=utt_queue.qsize(),
                     transcriptLines=turns_total,
                     lastUtteranceAt=time.time() if text else state.get("lastUtteranceAt"),
@@ -662,8 +668,12 @@ def run_bot() -> int:
             finally:
                 utt_queue.task_done()
 
-    worker = threading.Thread(target=_stt_worker, name="telemost-stt-worker", daemon=True)
-    worker.start()
+    workers = [
+        threading.Thread(target=_stt_worker, name=f"telemost-stt-worker-{idx}", daemon=True)
+        for idx in range(2)
+    ]
+    for w in workers:
+        w.start()
 
     chrome_args = [
         "--use-fake-ui-for-media-stream",
@@ -706,8 +716,10 @@ def run_bot() -> int:
             except Exception as exc:
                 _log(f"ERROR: navigate failed: {exc}")
                 state.set(error=f"navigate failed: {exc}", exited=True)
-                utt_queue.put(None)
-                worker.join(timeout=5)
+                for _ in workers:
+                    utt_queue.put(None)
+                for w in workers:
+                    w.join(timeout=5)
                 return 4
 
             _log("DOM content loaded; starting pre-join flow")
@@ -781,8 +793,20 @@ def run_bot() -> int:
                                 state.set(leaveReason="alone")
                                 break
 
-                _drain_page_utterances(page, utt_queue, state, flush_first=False)
-                time.sleep(0.8)
+                flush_sig = cfg.out_dir / "flush.signal"
+                if flush_sig.exists():
+                    try:
+                        flush_sig.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    _drain_page_utterances(page, utt_queue, state, flush_first=True)
+                    wait_end = time.time() + 2.2
+                    while utt_queue.unfinished_tasks > 0 and time.time() < wait_end:
+                        time.sleep(0.03)
+                    state.set(flushAckAt=time.time(), utterancesPending=utt_queue.qsize())
+                else:
+                    _drain_page_utterances(page, utt_queue, state, flush_first=False)
+                time.sleep(0.18)
 
             if _stop_requested(stop_flag, cfg.out_dir) and not state.get("leaveReason"):
                 _log("Stop signal received; flushing audio tracks and leaving meeting")
@@ -795,15 +819,19 @@ def run_bot() -> int:
             _quiet(context.close)
             _quiet(browser.close)
 
-            utt_queue.put(None)
-            worker.join(timeout=45.0)
+            for _ in workers:
+                utt_queue.put(None)
+            for w in workers:
+                w.join(timeout=25.0)
             state.set(inCall=False, utterancesPending=0, participantWavs=archive.summary(), exited=True)
             _log(f"Bot exited cleanly (transcriptLines={state.get('transcriptLines')})")
             return 0
     except Exception as exc:
         _log(f"UNHANDLED ERROR: {exc}\n{traceback.format_exc()}")
-        utt_queue.put(None)
-        worker.join(timeout=10.0)
+        for _ in workers:
+            utt_queue.put(None)
+        for w in workers:
+            w.join(timeout=5.0)
         state.set(error=f"unhandled: {exc}", exited=True)
         return 1
 

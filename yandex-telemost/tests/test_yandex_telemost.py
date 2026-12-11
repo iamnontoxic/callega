@@ -470,3 +470,151 @@ def test_playwright_wrapper_shell_and_private_join_iframe_flow(tmp_path: Path):
         assert iframe_events["leave_clicks"] == 1
         assert wrapper_clicks["wrapper_hangup"] == 0
         browser.close()
+
+
+def test_goloom_multi_speaker_csrc_vad_and_unmuted_attribution():
+    from playwright.sync_api import sync_playwright
+
+    launch_kw: dict = {
+        "headless": True,
+        "args": ["--autoplay-policy=no-user-gesture-required", "--disable-audio-output"],
+    }
+    chrom = bot.find_chromium_executable()
+    if chrom:
+        launch_kw["executable_path"] = chrom
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(**launch_kw)
+        ctx = browser.new_context()
+        ctx.add_init_script(build_webrtc_init_script("Hermes Agent"))
+        page = ctx.new_page()
+        page.set_content(
+            "<!doctype html><html><body>"
+            "<div class='GoloomParticipantsRenderer'>"
+            "  <div class='item selfView_1'><span class='TextName_1'>Hermes Agent</span></div>"
+            "  <div class='item'><div>Загружаем видео</div><span class='TextName_1'>Evgeny Goryunov</span>"
+            "    <svg data-testid='micro-off-icon'></svg></div>"
+            "  <div class='item'><span class='TextName_1'>пипипупу</span></div>"
+            "</div></body></html>"
+        )
+
+        res = page.evaluate("""async () => {
+          window.__hermesTelemostFeedSignaling({
+            hello: { participantId: 'self-bot-id', participantMeta: { name: 'Hermes Agent' } }
+          }, true);
+          window.__hermesTelemostFeedSignaling({
+            updateDescription: {
+              description: [
+                { id: 'self-bot-id', meta: { name: 'Hermes Agent', sendAudio: false }, sendAudio: false },
+                { id: 'peer-evg', meta: { name: 'Evgeny Goryunov', sendAudio: false }, sendAudio: false },
+                { id: 'peer-pipi', meta: { name: 'пипипупу', sendAudio: true }, sendAudio: true },
+                { id: 'peer-diag', meta: { name: 'Hermes Diag', sendAudio: false }, sendAudio: false }
+              ]
+            }
+          }, false);
+          // Remove departed diagnostic guest
+          window.__hermesTelemostFeedSignaling({
+            removeDescription: { descriptionId: ['peer-diag'] }
+          }, false);
+
+          // Create synthetic pooled Goloom audio_AA track driven by WebAudio oscillator
+          const ac = new AudioContext({ sampleRate: 16000 });
+          await ac.resume();
+          const dst = ac.createMediaStreamDestination();
+          const osc = ac.createOscillator();
+          const gain = ac.createGain();
+          osc.frequency.value = 320;
+          gain.gain.value = 0.25;
+          osc.connect(gain);
+          gain.connect(dst);
+          osc.start();
+
+          let currentCsrc = 3806725501;
+          const pooledSsrc = 512551521;
+          const fakeReceiver = {
+            track: dst.stream.getAudioTracks()[0],
+            getContributingSources: () => [{ source: currentCsrc, timestamp: Date.now(), audioLevel: 0.6 }],
+            getSynchronizationSources: () => [{ source: pooledSsrc, timestamp: Date.now(), audioLevel: 0.6 }]
+          };
+          const fakeTransceiver = { mid: 'audio_AA', direction: 'recvonly', currentDirection: 'recvonly', receiver: fakeReceiver };
+          // Register fake subscriber PC in injector by emitting track event on a real RTCPeerConnection
+          const pc = new RTCPeerConnection();
+          Object.defineProperty(pc, 'getTransceivers', { value: () => [fakeTransceiver] });
+          window.__hermesTelemostDrain();
+
+          // Phase 1: Only 'пипипупу' is unmuted (sendAudio: true) -> must bind CSRC 3806725501 -> 'пипипупу'
+          await new Promise(r => setTimeout(r, 450));
+          window.__hermesTelemostFlushAll();
+          const d1 = window.__hermesTelemostDrain();
+
+          // Phase 2: Evgeny unmutes too (both unmuted), and speaks on SAME pooled SSRC with new CSRC 2911223344
+          window.__hermesTelemostFeedSignaling({
+            upsertDescription: {
+              description: [{ id: 'peer-evg', meta: { name: 'Evgeny Goryunov', sendAudio: true }, sendAudio: true }]
+            }
+          }, false);
+          window.__hermesTelemostFeedSignaling({
+            slotsConfig: {
+              slots: [
+                { selfView: {}, vad: false },
+                { participant: { participantId: 'peer-evg' }, vad: true },
+                { participant: { participantId: 'peer-pipi' }, vad: false }
+              ]
+            }
+          }, false);
+          currentCsrc = 2911223344;
+          await new Promise(r => setTimeout(r, 450));
+          window.__hermesTelemostFlushAll();
+          const d2 = window.__hermesTelemostDrain();
+
+          osc.stop();
+          pc.close();
+          await ac.close();
+          return { d1, d2 };
+        }""")
+        browser.close()
+
+    assert "Загружаем видео" not in res["d1"]["participants"]
+    assert "Hermes Diag" not in res["d1"]["participants"]
+    assert set(res["d1"]["participants"]) == {"Evgeny Goryunov", "пипипупу"}
+    assert len(res["d1"]["utterances"]) >= 1
+    assert res["d1"]["utterances"][0]["speaker"] == "пипипупу"
+    assert len(res["d2"]["utterances"]) >= 1
+    assert res["d2"]["utterances"][-1]["speaker"] == "Evgeny Goryunov"
+
+
+def test_in_memory_wav_and_live_flush_handshake(tmp_path: Path):
+    import time
+
+    pcm = _make_tone_pcm(440.0, 0.35)
+    wav_mem = stt.pcm_to_wav_bytes(pcm, sample_rate=16000)
+    assert wav_mem[:4] == b"RIFF"
+    assert wav_mem[8:12] == b"WAVE"
+    assert len(wav_mem) == 44 + len(pcm)
+
+    # Verify _request_live_flush writes flush.signal and returns promptly once bot updates flushAckAt
+    out_dir = tmp_path / "tm-flush"
+    out_dir.mkdir(parents=True)
+    status_file = out_dir / "status.json"
+    status_file.write_text(json.dumps({"inCall": True, "exited": False, "utterancesPending": 1}), encoding="utf-8")
+
+    def _fake_bot_ack():
+        sig = out_dir / "flush.signal"
+        for _ in range(40):
+            if sig.exists():
+                sig.unlink(missing_ok=True)
+                status_file.write_text(
+                    json.dumps({"inCall": True, "exited": False, "utterancesPending": 0, "flushAckAt": time.time()}),
+                    encoding="utf-8",
+                )
+                return
+            time.sleep(0.01)
+
+    t = threading.Thread(target=_fake_bot_ack, daemon=True)
+    t.start()
+    t0 = time.time()
+    with patch.object(pm, "_pid_is_recorded_bot", return_value=True):
+        pm._request_live_flush({"pid": 12345, "pid_create_ms": 1}, out_dir, timeout=1.5)
+    elapsed = time.time() - t0
+    assert elapsed < 0.6
+    assert not (out_dir / "flush.signal").exists()

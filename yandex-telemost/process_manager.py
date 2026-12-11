@@ -221,16 +221,46 @@ def status() -> dict[str, Any]:
     }
 
 
+def _request_live_flush(active: dict[str, Any], out_dir: Path, timeout: float = 2.0) -> None:
+    """If the bot is actively in-call, trigger an immediate WebAudio + STT flush before reading."""
+    pid = int(active.get("pid") or 0)
+    if not _pid_is_recorded_bot(pid, active):
+        return
+    st_before = read_json(out_dir / "status.json")
+    if not isinstance(st_before, dict) or not st_before.get("inCall") or st_before.get("exited"):
+        return
+    req_ts = time.time()
+    flush_sig = out_dir / "flush.signal"
+    try:
+        flush_sig.write_text(f"{req_ts:.6f}\n", encoding="utf-8")
+    except OSError:
+        return
+    deadline = req_ts + timeout
+    while time.time() < deadline:
+        st_now = read_json(out_dir / "status.json")
+        st_dict = st_now if isinstance(st_now, dict) else {}
+        ack_ts = float(st_dict.get("flushAckAt") or 0.0)
+        pending = int(st_dict.get("utterancesPending") or 0)
+        if not flush_sig.exists() and ack_ts >= (req_ts - 0.05) and pending == 0:
+            break
+        if st_dict.get("exited"):
+            break
+        time.sleep(0.04)
+
+
 def transcript(
     *,
     last: Optional[int] = None,
     fmt: str = "dialogue",
     speaker: Optional[str] = None,
+    flush_live: bool = True,
 ) -> dict[str, Any]:
     active = _read_active()
     if not active:
         return dict(_NO_ACTIVE)
     out_dir = Path(active.get("out_dir", ""))
+    if flush_live and out_dir.is_dir():
+        _request_live_flush(active, out_dir)
     meeting_id = active.get("meeting_id")
     speaker_needle = (speaker or "").strip().lower()
 
