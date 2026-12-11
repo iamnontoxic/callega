@@ -400,6 +400,78 @@ class SttTranscriber:
         return s
 
 
+_SILERO_VOICES = ("aidar", "eugene", "xenia", "baya", "kseniya")
+
+
+def synthesize_speech_wav(
+    text: str,
+    *,
+    tts_url: str = "http://127.0.0.1:8771/tts",
+    voice: str = "aidar",
+    timeout: float = 25.0,
+) -> tuple[bytes, str]:
+    """Synthesize Russian/multilingual speech into audio bytes (WAV or MP3/OGG fallback).
+
+    Tries the local Silero TTS server (:8771/tts -> 24 kHz PCM16 WAV) first with zero
+    cloud/ffmpeg dependency, then falls back to Hermes' built-in TTS tool if configured.
+    Returns ``(audio_bytes, backend_tag)``.
+    """
+    clean_text = re.sub(r"\s+", " ", (text or "")).strip()
+    if not clean_text:
+        raise ValueError("TTS text is empty")
+
+    errors: list[str] = []
+    eff_voice = (voice or "aidar").strip().lower()
+    if eff_voice not in _SILERO_VOICES:
+        eff_voice = "aidar"
+
+    eff_url = (tts_url or "").strip()
+    if eff_url:
+        try:
+            payload = json.dumps(
+                {
+                    "text": clean_text,
+                    "speaker": eff_voice,
+                    "sample_rate": 24000,
+                    "put_accent": True,
+                    "put_yo": True,
+                    "put_stress_homographs": True,
+                    "put_yo_homographs": True,
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            _status, raw = _http_post_keepalive(
+                eff_url,
+                payload,
+                {"Content-Type": "application/json"},
+                timeout=timeout,
+            )
+            if len(raw) > 44 and raw[:4] == b"RIFF":
+                return raw, f"silero:{eff_voice}"
+            errors.append(f"silero_invalid_wav({len(raw)}B)")
+        except Exception as exc:
+            errors.append(f"silero_http({exc})")
+
+    try:
+        from tools.tts_tool import text_to_speech_tool
+        res_raw = text_to_speech_tool(text=clean_text)
+        res = json.loads(res_raw) if isinstance(res_raw, str) else (res_raw or {})
+        file_path = res.get("file_path") or ""
+        if not file_path and isinstance(res.get("media"), str):
+            m_str = res["media"].strip()
+            if m_str.startswith("MEDIA:"):
+                file_path = m_str[len("MEDIA:"):].strip()
+        if file_path and Path(file_path).is_file():
+            audio_bytes = Path(file_path).read_bytes()
+            if audio_bytes:
+                return audio_bytes, "hermes:tts"
+        errors.append(f"hermes_tts_empty({res})")
+    except Exception as exc:
+        errors.append(f"hermes_tts({exc})")
+
+    raise RuntimeError("TTS synthesis failed across all backends: " + "; ".join(errors))
+
+
 @dataclass
 class UtteranceSegment:
     seq: int

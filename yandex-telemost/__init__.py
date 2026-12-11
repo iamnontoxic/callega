@@ -10,11 +10,13 @@ from .cli import register_cli as _register_telemost_cli, telemost_command as _te
 from .tools import (
     TELEMOST_JOIN_SCHEMA,
     TELEMOST_LEAVE_SCHEMA,
+    TELEMOST_SAY_SCHEMA,
     TELEMOST_STATUS_SCHEMA,
     TELEMOST_TRANSCRIPT_SCHEMA,
     check_telemost_requirements,
     handle_telemost_join,
     handle_telemost_leave,
+    handle_telemost_say,
     handle_telemost_status,
     handle_telemost_transcript,
 )
@@ -25,6 +27,7 @@ _TOOLS = (
     ("telemost_join", TELEMOST_JOIN_SCHEMA, handle_telemost_join, "📞"),
     ("telemost_status", TELEMOST_STATUS_SCHEMA, handle_telemost_status, "🟢"),
     ("telemost_transcript", TELEMOST_TRANSCRIPT_SCHEMA, handle_telemost_transcript, "📝"),
+    ("telemost_say", TELEMOST_SAY_SCHEMA, handle_telemost_say, "🗣️"),
     ("telemost_leave", TELEMOST_LEAVE_SCHEMA, handle_telemost_leave, "👋"),
 )
 

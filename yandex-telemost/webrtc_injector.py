@@ -68,6 +68,7 @@ _WEBRTC_TEMPLATE = r"""
     fallbackCounter: 0,
     activeDomSpeakers: [],     // [{name, ts}]
     audioCtx: null,
+    micBus: null,
     sinkContainer: null,
   };
 
@@ -117,7 +118,121 @@ _WEBRTC_TEMPLATE = r"""
     return state.fallbackOrder.get(k);
   }
 
-  // 1. Silent fake getUserMedia so the bot never injects a 440Hz beep or green video
+  // 1. Persistent silent WebAudio virtual microphone bus (supports live TTS injection via telemost_say)
+  function ensureMicBus() {
+    if (state.micBus && state.micBus.ctx && state.micBus.ctx.state !== 'closed') {
+      if (state.micBus.ctx.state === 'suspended') {
+        state.micBus.ctx.resume().catch(() => {});
+      }
+      return state.micBus;
+    }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    let ctx;
+    try {
+      ctx = new AC({ sampleRate: 48000 });
+    } catch (_e) {
+      ctx = new AC();
+    }
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+    const dst = ctx.createMediaStreamDestination();
+    const keepOsc = ctx.createOscillator();
+    const zeroGain = ctx.createGain();
+    zeroGain.gain.value = 0;
+    keepOsc.connect(zeroGain);
+    zeroGain.connect(dst);
+    keepOsc.start();
+
+    const ttsGain = ctx.createGain();
+    ttsGain.gain.value = 1.0;
+    ttsGain.connect(dst);
+
+    // Silent monitor to ctx.destination keeps Chromium's WebAudio render clock ticking smoothly
+    const monGain = ctx.createGain();
+    monGain.gain.value = 0;
+    ttsGain.connect(monGain);
+    monGain.connect(ctx.destination);
+
+    const masterTrack = dst.stream.getAudioTracks()[0] || null;
+    if (masterTrack) {
+      masterTrack.enabled = true;
+      state.localTrackIds.add(masterTrack.id);
+    }
+    state.micBus = {
+      ctx,
+      dst,
+      keepOsc,
+      zeroGain,
+      ttsGain,
+      monGain,
+      masterTrack,
+      trackIds: new Set(masterTrack ? [masterTrack.id] : []),
+      issuedTracks: [],
+      activeSources: [],
+      playUntilTime: 0,
+      speakingUntilMs: 0,
+    };
+    return state.micBus;
+  }
+
+  function decodePcmWavToAudioBuffer(ctx, bytes) {
+    if (!bytes || bytes.byteLength < 44) return null;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const tag = (off) => String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+    if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return null;
+    let audioFormat = 0;
+    let numChannels = 0;
+    let sampleRate = 0;
+    let bitsPerSample = 0;
+    let dataOffset = -1;
+    let dataSize = 0;
+    let off = 12;
+    while (off + 8 <= bytes.byteLength) {
+      const cid = tag(off);
+      const csize = dv.getUint32(off + 4, true);
+      const body = off + 8;
+      if (cid === 'fmt ' && csize >= 16 && body + 16 <= bytes.byteLength) {
+        audioFormat = dv.getUint16(body, true);
+        numChannels = dv.getUint16(body + 2, true);
+        sampleRate = dv.getUint32(body + 4, true);
+        bitsPerSample = dv.getUint16(body + 14, true);
+      } else if (cid === 'data') {
+        dataOffset = body;
+        dataSize = Math.min(csize, bytes.byteLength - body);
+        break;
+      }
+      off = body + csize + (csize & 1);
+    }
+    if (dataOffset < 0 || dataSize <= 0 || numChannels < 1 || sampleRate < 8000) return null;
+    if (audioFormat === 1 && bitsPerSample === 16) {
+      const frames = Math.floor(dataSize / (numChannels * 2));
+      if (frames <= 0) return null;
+      const buf = ctx.createBuffer(numChannels, frames, sampleRate);
+      for (let ch = 0; ch < numChannels; ch++) {
+        const out = buf.getChannelData(ch);
+        for (let i = 0; i < frames; i++) {
+          out[i] = dv.getInt16(dataOffset + (i * numChannels + ch) * 2, true) / 32768.0;
+        }
+      }
+      return buf;
+    }
+    if (audioFormat === 3 && bitsPerSample === 32) {
+      const frames = Math.floor(dataSize / (numChannels * 4));
+      if (frames <= 0) return null;
+      const buf = ctx.createBuffer(numChannels, frames, sampleRate);
+      for (let ch = 0; ch < numChannels; ch++) {
+        const out = buf.getChannelData(ch);
+        for (let i = 0; i < frames; i++) {
+          out[i] = dv.getFloat32(dataOffset + (i * numChannels + ch) * 4, true);
+        }
+      }
+      return buf;
+    }
+    return null;
+  }
+
   if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
     const origGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
     navigator.mediaDevices.getUserMedia = async function(constraints) {
@@ -125,20 +240,36 @@ _WEBRTC_TEMPLATE = r"""
         const wantAudio = !!(constraints && constraints.audio);
         const wantVideo = !!(constraints && constraints.video);
         const tracks = [];
+        let devs = [];
+        if ((wantAudio || wantVideo) && navigator.mediaDevices.enumerateDevices) {
+          try { devs = await navigator.mediaDevices.enumerateDevices(); } catch (_e) {}
+        }
         if (wantAudio) {
-          const AC = window.AudioContext || window.webkitAudioContext;
-          const silentCtx = new AC();
-          const dst = silentCtx.createMediaStreamDestination();
-          const osc = silentCtx.createOscillator();
-          const gain = silentCtx.createGain();
-          gain.gain.value = 0;
-          osc.connect(gain);
-          gain.connect(dst);
-          osc.start();
-          for (const t of dst.stream.getAudioTracks()) {
-            t.enabled = false;
-            state.localTrackIds.add(t.id);
-            tracks.push(t);
+          const bus = ensureMicBus();
+          if (bus && bus.masterTrack) {
+            const reqDevId = (typeof constraints.audio === 'object' && constraints.audio)
+              ? (typeof constraints.audio.deviceId === 'string'
+                  ? constraints.audio.deviceId
+                  : (constraints.audio.deviceId && (constraints.audio.deviceId.exact || constraints.audio.deviceId.ideal)))
+              : '';
+            const matched = (reqDevId && devs.find((d) => d.kind === 'audioinput' && d.deviceId === reqDevId))
+              || devs.find((d) => d.kind === 'audioinput' && d.label)
+              || devs.find((d) => d.kind === 'audioinput');
+            const audioLabel = (matched && matched.label) || '';
+            const audioDeviceId = (matched && matched.deviceId) || 'default';
+            const cloned = bus.masterTrack.clone();
+            cloned.enabled = true;
+            if (audioLabel) {
+              try { Object.defineProperty(cloned, 'label', { get: () => audioLabel, configurable: true }); } catch (_e) {}
+            }
+            if (typeof cloned.getSettings === 'function') {
+              const origSettings = cloned.getSettings.bind(cloned);
+              cloned.getSettings = () => ({ ...origSettings(), deviceId: audioDeviceId });
+            }
+            state.localTrackIds.add(cloned.id);
+            bus.trackIds.add(cloned.id);
+            bus.issuedTracks.push(cloned);
+            tracks.push(cloned);
           }
         }
         if (wantVideo) {
@@ -152,8 +283,13 @@ _WEBRTC_TEMPLATE = r"""
           }
           const vStream = canvas.captureStream ? canvas.captureStream(1) : null;
           if (vStream) {
+            const vMatch = devs.find((d) => d.kind === 'videoinput' && d.label) || devs.find((d) => d.kind === 'videoinput');
+            const videoLabel = (vMatch && vMatch.label) || '';
             for (const t of vStream.getVideoTracks()) {
               t.enabled = false;
+              if (videoLabel) {
+                try { Object.defineProperty(t, 'label', { get: () => videoLabel, configurable: true }); } catch (_e) {}
+              }
               state.localTrackIds.add(t.id);
               tracks.push(t);
             }
@@ -962,6 +1098,144 @@ _WEBRTC_TEMPLATE = r"""
     handleGoloomSignaling(msg, !!isOutgoing);
     if (!isOutgoing) indexSignalingObject(msg, '', 0);
     return state.goloomPeers.size;
+  };
+
+  window.__hermesTelemostPlayWavBase64 = async (b64Audio, opts) => {
+    const bus = ensureMicBus();
+    if (!bus || !bus.ctx) return { ok: false, error: 'WebAudio unavailable' };
+    if (bus.ctx.state === 'suspended') {
+      try { await bus.ctx.resume(); } catch (_e) {}
+    }
+    const bin = atob(b64Audio);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+
+    let audioBuf = decodePcmWavToAudioBuffer(bus.ctx, bytes);
+    if (!audioBuf) {
+      audioBuf = await bus.ctx.decodeAudioData(bytes.buffer.slice(0));
+    }
+    if (!audioBuf || !audioBuf.duration) {
+      return { ok: false, error: 'Decoded empty audio buffer' };
+    }
+
+    const waitMs = (opts && typeof opts.waitSenderMs === 'number') ? opts.waitSenderMs : 1200;
+    const deadline = Date.now() + waitMs;
+    let sendersReady = 0;
+    let replacedSenders = 0;
+
+    const hasOutboundAudioTransceiver = () => {
+      for (const pc of state.pcs) {
+        if (!pc || pc.connectionState === 'closed' || pc.signalingState === 'closed') continue;
+        const trs = pc.getTransceivers ? pc.getTransceivers() : [];
+        for (const tr of trs) {
+          if (!tr || tr.stopped) continue;
+          const dir = tr.direction || tr.currentDirection || '';
+          if (dir !== 'sendonly' && dir !== 'sendrecv') continue;
+          const st = tr.sender && tr.sender.track;
+          const rt = tr.receiver && tr.receiver.track;
+          if ((st && st.kind === 'audio') || (rt && rt.kind === 'audio')) return true;
+        }
+      }
+      return false;
+    };
+
+    const ensureSendersAttached = async (allowForceAttach) => {
+      let ready = 0;
+      for (const pc of state.pcs) {
+        if (!pc || pc.connectionState === 'closed' || pc.signalingState === 'closed') continue;
+        const transceivers = pc.getTransceivers ? pc.getTransceivers() : [];
+        for (const tr of transceivers) {
+          if (!tr || tr.stopped) continue;
+          const dir = tr.direction || tr.currentDirection || '';
+          if (dir !== 'sendonly' && dir !== 'sendrecv') continue;
+          const sender = tr.sender;
+          if (!sender) continue;
+          const recTrack = tr.receiver && tr.receiver.track;
+          const isAudio = (sender.track && sender.track.kind === 'audio')
+            || (!sender.track && recTrack && recTrack.kind === 'audio');
+          if (!isAudio) continue;
+          if (sender.track && sender.track.readyState === 'live') {
+            if (!bus.trackIds.has(sender.track.id) && bus.masterTrack) {
+              try {
+                const fresh = bus.masterTrack.clone();
+                fresh.enabled = true;
+                state.localTrackIds.add(fresh.id);
+                bus.trackIds.add(fresh.id);
+                bus.issuedTracks.push(fresh);
+                await sender.replaceTrack(fresh);
+                replacedSenders += 1;
+              } catch (_e) {}
+            } else {
+              sender.track.enabled = true;
+            }
+            ready += 1;
+          } else if (allowForceAttach && bus.masterTrack) {
+            try {
+              const fresh = bus.masterTrack.clone();
+              fresh.enabled = true;
+              state.localTrackIds.add(fresh.id);
+              bus.trackIds.add(fresh.id);
+              bus.issuedTracks.push(fresh);
+              await sender.replaceTrack(fresh);
+              replacedSenders += 1;
+              ready += 1;
+            } catch (_e) {}
+          }
+        }
+      }
+      return ready;
+    };
+
+    if (hasOutboundAudioTransceiver()) {
+      while (Date.now() < deadline) {
+        sendersReady = await ensureSendersAttached(false);
+        if (sendersReady > 0) break;
+        await new Promise((r) => setTimeout(r, 45));
+      }
+      if (sendersReady === 0) {
+        sendersReady = await ensureSendersAttached(true);
+      }
+    }
+    for (const t of bus.issuedTracks) {
+      if (t && t.readyState === 'live') t.enabled = true;
+    }
+
+    const nowCtx = bus.ctx.currentTime;
+    const warmupSec = (opts && typeof opts.warmupSec === 'number') ? opts.warmupSec : 0.14;
+    const startAt = Math.max(nowCtx + warmupSec, bus.playUntilTime || 0);
+    const src = bus.ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(bus.ttsGain);
+    bus.activeSources.push(src);
+    src.onended = () => {
+      const idx = bus.activeSources.indexOf(src);
+      if (idx >= 0) bus.activeSources.splice(idx, 1);
+      try { src.disconnect(); } catch (_e) {}
+    };
+    src.start(startAt);
+    bus.playUntilTime = startAt + audioBuf.duration + 0.08;
+    const totalWaitSec = (bus.playUntilTime - nowCtx) + 0.18;
+    bus.speakingUntilMs = Date.now() + Math.ceil(totalWaitSec * 1000);
+
+    return {
+      ok: true,
+      durationSec: Math.round(audioBuf.duration * 100) / 100,
+      scheduledSec: Math.round(totalWaitSec * 100) / 100,
+      sampleRate: audioBuf.sampleRate,
+      ctxSampleRate: bus.ctx.sampleRate,
+      ctxState: bus.ctx.state,
+      sendersReady,
+      replacedSenders,
+    };
+  };
+
+  window.__hermesTelemostIsSpeaking = () => {
+    const bus = state.micBus;
+    if (!bus || !bus.ctx) return false;
+    if (bus.activeSources && bus.activeSources.length > 0) return true;
+    if (bus.playUntilTime && bus.ctx.currentTime < bus.playUntilTime + 0.12) return true;
+    if (bus.speakingUntilMs && Date.now() < bus.speakingUntilMs) return true;
+    return false;
   };
 
   window.__hermesTelemostFlushAll = () => {

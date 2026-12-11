@@ -94,6 +94,8 @@ def _plugin_settings() -> dict[str, str]:
         "stt_url": "http://127.0.0.1:8765/v1/audio/transcriptions",
         "stt_model": "gigaam-v4",
         "language": "ru",
+        "tts_url": "http://127.0.0.1:8771/tts",
+        "tts_voice": "aidar",
     }
     try:
         from hermes_cli.config import load_config_readonly
@@ -102,7 +104,7 @@ def _plugin_settings() -> dict[str, str]:
         for k in ("plugins", "entries", "yandex-telemost", "settings"):
             node = node.get(k) if isinstance(node, dict) else None
         if isinstance(node, dict):
-            for k in ("stt_url", "stt_model", "language"):
+            for k in ("stt_url", "stt_model", "language", "tts_url", "tts_voice"):
                 if isinstance(node.get(k), str) and node[k].strip():
                     out[k] = node[k].strip()
     except Exception:
@@ -137,9 +139,14 @@ def start(
     meeting_id = meeting_id_from_url(url)
     out = Path(out_dir) if out_dir else (_root() / meeting_id)
     out.mkdir(parents=True, exist_ok=True)
-    for stale in ("transcript.txt", "transcript.md", "segments.jsonl", "status.json", "stop.signal"):
+    for stale in ("transcript.txt", "transcript.md", "segments.jsonl", "status.json", "stop.signal", "flush.signal"):
         with contextlib.suppress(OSError):
             (out / stale).unlink()
+    say_q_dir = out / "say_queue"
+    if say_q_dir.is_dir():
+        for stale_q in say_q_dir.glob("*"):
+            with contextlib.suppress(OSError):
+                stale_q.unlink()
 
     settings = _plugin_settings()
     env: dict[str, str] = {
@@ -155,6 +162,8 @@ def start(
     env["HERMES_TELEMOST_STT_URL"] = settings["stt_url"]
     env["HERMES_TELEMOST_STT_MODEL"] = settings["stt_model"]
     env["HERMES_TELEMOST_LANGUAGE"] = (language if language is not None else settings["language"])
+    env["HERMES_TELEMOST_TTS_URL"] = settings["tts_url"]
+    env["HERMES_TELEMOST_TTS_VOICE"] = settings["tts_voice"]
     env["HERMES_TELEMOST_SAVE_WAVS"] = "1" if save_participant_wavs else "0"
     if headed:
         env["HERMES_TELEMOST_HEADED"] = "1"
@@ -372,4 +381,87 @@ def stop(*, reason: str = "requested") -> dict[str, Any]:
         "transcriptPath": str(out_path / "transcript.txt") if out_path else None,
         "markdownPath": str(out_path / "transcript.md") if out_path else None,
         "participantWavs": wavs,
+    }
+
+
+def say(
+    text: str,
+    *,
+    voice: Optional[str] = None,
+    wait_finish: bool = False,
+    timeout: float = 25.0,
+) -> dict[str, Any]:
+    """Enqueue *text* to be synthesized and spoken aloud in the active Telemost meeting."""
+    clean_text = (text or "").strip()
+    if not clean_text:
+        return {"ok": False, "error": "text is required"}
+    active = _read_active()
+    if not active:
+        return dict(_NO_ACTIVE)
+    pid = int(active.get("pid", 0))
+    if not _pid_is_recorded_bot(pid, active):
+        return {"ok": False, "error": "Telemost bot process is not running"}
+    out_dir_raw = active.get("out_dir")
+    if not out_dir_raw:
+        return {"ok": False, "error": "active meeting record missing out_dir"}
+    out_dir = Path(out_dir_raw)
+    st = read_json(out_dir / "status.json")
+    st_dict = st if isinstance(st, dict) else {}
+    if not st_dict.get("inCall") or st_dict.get("exited"):
+        return {
+            "ok": False,
+            "error": "Telemost bot is not in call yet — wait until status reports inCall=true",
+            "inCall": bool(st_dict.get("inCall")),
+            "lobbyWaiting": bool(st_dict.get("lobbyWaiting")),
+        }
+
+    req_id = max(int(time.time() * 1000), int(st_dict.get("lastSayAckId") or 0) + 1)
+    say_dir = out_dir / "say_queue"
+    say_dir.mkdir(parents=True, exist_ok=True)
+    req_path = say_dir / f"{req_id:015d}.json"
+    atomic_write_json(
+        req_path,
+        {"id": req_id, "text": clean_text, "voice": (voice or "").strip()},
+    )
+
+    deadline = time.time() + max(2.0, timeout)
+    while time.time() < deadline:
+        if not _pid_is_recorded_bot(pid, active):
+            return {"ok": False, "error": "Telemost bot exited while speaking"}
+        cur = read_json(out_dir / "status.json")
+        cur_d = cur if isinstance(cur, dict) else {}
+        ack_id = int(cur_d.get("lastSayAckId") or 0)
+        if ack_id >= req_id:
+            err = cur_d.get("lastSayError")
+            if err:
+                return {
+                    "ok": False,
+                    "error": str(err),
+                    "meetingId": active.get("meeting_id"),
+                }
+            dur_s = float(cur_d.get("lastSayDurationSec") or 0.0)
+            if wait_finish:
+                fin_deadline = time.time() + max(3.0, dur_s + 4.0)
+                while time.time() < fin_deadline:
+                    c2 = read_json(out_dir / "status.json")
+                    c2_d = c2 if isinstance(c2, dict) else {}
+                    if c2_d.get("exited") or c2_d.get("micState") != "speaking":
+                        cur_d = c2_d
+                        break
+                    time.sleep(0.08)
+            return {
+                "ok": True,
+                "meetingId": active.get("meeting_id"),
+                "spoken": clean_text,
+                "durationSec": dur_s,
+                "ttsBackend": cur_d.get("ttsBackend"),
+                "micState": cur_d.get("micState"),
+                "utterancesSpoken": cur_d.get("utterancesSpoken"),
+            }
+        time.sleep(0.05)
+
+    return {
+        "ok": False,
+        "error": "Timed out waiting for Telemost bot to start speech playback",
+        "meetingId": active.get("meeting_id"),
     }

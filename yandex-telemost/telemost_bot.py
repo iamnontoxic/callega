@@ -16,12 +16,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
 
-from ._jsonfile import atomic_write_json
+from ._jsonfile import atomic_write_json, read_json
 from .stt_pipeline import (
     DialogueTranscriptStore,
     ParticipantAudioArchive,
     SttTranscriber,
     UtteranceSegment,
+    synthesize_speech_wav,
 )
 from .webrtc_injector import build_webrtc_init_script
 
@@ -153,6 +154,13 @@ class BotState:
             "segmentsPath": str(out_dir / "segments.jsonl"),
             "participantsAudioDir": str(out_dir / "participants"),
             "micState": "muted",
+            "utterancesSpoken": 0,
+            "lastSpokenAt": None,
+            "lastSpokenText": None,
+            "lastSayAckId": 0,
+            "lastSayDurationSec": 0.0,
+            "lastSayError": None,
+            "ttsBackend": None,
             "leaveReason": None,
             "error": None,
             "exited": False,
@@ -360,6 +368,95 @@ def _probe_in_call(page) -> Optional[Any]:
     return None
 
 
+_SET_MIC_STATE_JS = r"""
+(wantMuted) => {
+  const isVis = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const hasGlobalBar = !!document.querySelector('[data-testid="orb-global-bar"], [data-test-id="orb-global-bar"]');
+  const hasCallRoot = !!document.querySelector(
+    '[data-testid="call-content"], [data-test-id="call-content"], .GoloomParticipantsRenderer, [data-telemost-in-call="1"]'
+  );
+  if (hasGlobalBar && !hasCallRoot) return null;
+
+  const muteRe = /Выключить микрофон|Отключить микрофон|Turn off microphone|Mute microphone/i;
+  const unmuteRe = /Включить микрофон|Turn on microphone|Unmute microphone/i;
+  const candidates = Array.from(document.querySelectorAll(
+    '[data-testid="turn-on-mic-button"], [data-test-id="turn-on-mic-button"], ' +
+    '[data-testid="turn-off-mic-button"], [data-test-id="turn-off-mic-button"], ' +
+    '[data-testid="call-toolbar"] button, [data-test-id="call-toolbar"] button, ' +
+    'button[aria-label*="микрофон" i], button[title*="микрофон" i], button[aria-label*="microphone" i]'
+  )).filter(isVis);
+
+  for (const btn of candidates) {
+    const tid = (btn.getAttribute('data-testid') || btn.getAttribute('data-test-id') || '').trim();
+    if (tid === 'mute-audio') continue;
+    const label = (btn.getAttribute('aria-label') || btn.getAttribute('title') || btn.innerText || '').trim();
+    const isCurrentlyMuted = unmuteRe.test(label) || (!muteRe.test(label) && tid === 'turn-on-mic-button');
+    const isCurrentlyLive = muteRe.test(label) || (!unmuteRe.test(label) && tid === 'turn-off-mic-button');
+    if (!isCurrentlyMuted && !isCurrentlyLive) continue;
+    if (wantMuted) {
+      if (isCurrentlyMuted) return 'already_muted';
+      btn.click();
+      return 'clicked_mute';
+    } else {
+      if (isCurrentlyLive) return 'already_unmuted';
+      btn.click();
+      return 'clicked_unmute';
+    }
+  }
+  return null;
+}
+"""
+
+
+def _set_mic_muted(page, want_muted: bool) -> Optional[str]:
+    def _try_frames() -> Optional[str]:
+        frames = _candidate_call_frames(page)
+        ordered = sorted(frames, key=lambda f: 0 if _is_call_child_frame(page, f) else 1)
+        for fr in ordered:
+            act = _quiet(fr.evaluate, _SET_MIC_STATE_JS, bool(want_muted))
+            if act:
+                return str(act)
+        return None
+
+    res = _try_frames()
+    if res is None and hasattr(page, "mouse"):
+        _quiet(page.mouse.move, 640, 740)
+        time.sleep(0.08)
+        res = _try_frames()
+    return res
+
+
+def _play_wav_in_call_frame(page, audio_bytes: bytes) -> dict[str, Any]:
+    b64_audio = base64.b64encode(audio_bytes).decode("ascii")
+    frames = _candidate_call_frames(page) or _all_live_frames(page)
+    ordered = sorted(frames, key=lambda f: 0 if _is_call_child_frame(page, f) else 1)
+    last_err = "no call frame with WebAudio bridge"
+    for fr in ordered:
+        res = _quiet(
+            fr.evaluate,
+            "(b64) => window.__hermesTelemostPlayWavBase64 ? window.__hermesTelemostPlayWavBase64(b64) : null",
+            b64_audio,
+        )
+        if isinstance(res, dict):
+            if res.get("ok"):
+                return res
+            last_err = str(res.get("error") or last_err)
+    raise RuntimeError(last_err)
+
+
+def _is_speaking_in_any_frame(page) -> bool:
+    for fr in (_candidate_call_frames(page) or _all_live_frames(page)):
+        if bool(_quiet(fr.evaluate, "window.__hermesTelemostIsSpeaking ? window.__hermesTelemostIsSpeaking() : false")):
+            return True
+    return False
+
+
 def _click_leave(page) -> Optional[str]:
     for fr in _candidate_call_frames(page):
         clicked = _quiet(fr.evaluate, _LEAVE_CLICK_JS)
@@ -522,6 +619,8 @@ def _config_from_env() -> SimpleNamespace:
         language=env("HERMES_TELEMOST_LANGUAGE", "ru").strip(),
         stt_url=env("HERMES_TELEMOST_STT_URL", "http://127.0.0.1:8765/v1/audio/transcriptions").strip(),
         stt_model=env("HERMES_TELEMOST_STT_MODEL", "gigaam-v4").strip(),
+        tts_url=env("HERMES_TELEMOST_TTS_URL", "http://127.0.0.1:8771/tts").strip(),
+        tts_voice=env("HERMES_TELEMOST_TTS_VOICE", "aidar").strip() or "aidar",
         save_wavs=env("HERMES_TELEMOST_SAVE_WAVS", "1").lower() not in {"0", "false", "no"},
         lobby_timeout=float(env("HERMES_TELEMOST_LOBBY_TIMEOUT", "300")),
     )
@@ -792,6 +891,77 @@ def run_bot() -> int:
                                 _log("Alone grace window elapsed; leaving call")
                                 state.set(leaveReason="alone")
                                 break
+
+                if state.get("inCall"):
+                    say_dir = cfg.out_dir / "say_queue"
+                    pending_says = sorted(say_dir.glob("*.json")) if say_dir.is_dir() else []
+                    for req_file in pending_says:
+                        req_obj = read_json(req_file)
+                        try:
+                            req_file.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        if not isinstance(req_obj, dict):
+                            continue
+                        req_id = int(req_obj.get("id") or int(time.time() * 1000))
+                        say_text = str(req_obj.get("text") or "").strip()
+                        say_voice = str(req_obj.get("voice") or cfg.tts_voice).strip() or cfg.tts_voice
+                        if not say_text:
+                            state.set(lastSayAckId=req_id, lastSayError="empty text")
+                            continue
+                        try:
+                            audio_bytes, tts_backend = synthesize_speech_wav(
+                                say_text, tts_url=cfg.tts_url, voice=say_voice
+                            )
+                            mic_act = _set_mic_muted(page, False)
+                            if mic_act == "clicked_unmute":
+                                time.sleep(0.24)
+                            play_res = _play_wav_in_call_frame(page, audio_bytes)
+                            dur_s = float(play_res.get("durationSec") or 0.0)
+                            sched_s = float(play_res.get("scheduledSec") or (dur_s + 0.35))
+                            speaking_until = max(
+                                float(state.get("_speakingUntil") or 0.0),
+                                time.time() + sched_s + 0.15,
+                            )
+                            spoken_n = int(state.get("utterancesSpoken") or 0) + 1
+                            now_ms = int(time.time() * 1000)
+                            turns_total = store.add_segment(
+                                UtteranceSegment(
+                                    seq=1_000_000 + spoken_n,
+                                    speaker=cfg.guest_name,
+                                    text=say_text,
+                                    start_ms=now_ms,
+                                    end_ms=now_ms + max(100, int(dur_s * 1000)),
+                                    track_id="tts-out",
+                                ),
+                                archive_summary=archive.summary(),
+                            )
+                            _log(
+                                f"TTS [{cfg.guest_name}] ({tts_backend}, {dur_s:.2f}s, mic={mic_act}, play={play_res}): {say_text}"
+                            )
+                            state.set(
+                                micState="speaking",
+                                _speakingUntil=speaking_until,
+                                utterancesSpoken=spoken_n,
+                                lastSpokenAt=time.time(),
+                                lastSpokenText=say_text,
+                                lastSayAckId=req_id,
+                                lastSayDurationSec=dur_s,
+                                lastSayError=None,
+                                ttsBackend=tts_backend,
+                                transcriptLines=turns_total,
+                            )
+                        except Exception as exc:
+                            _log(f"TTS error (id={req_id}): {exc}")
+                            state.set(lastSayAckId=req_id, lastSayError=str(exc))
+
+                    if state.get("micState") == "speaking":
+                        has_more = say_dir.is_dir() and any(say_dir.glob("*.json"))
+                        spk_until = float(state.get("_speakingUntil") or 0.0)
+                        if not has_more and time.time() >= spk_until and not _is_speaking_in_any_frame(page):
+                            mute_act = _set_mic_muted(page, True)
+                            _log(f"TTS playback finished; re-muted mic ({mute_act})")
+                            state.set(micState="muted")
 
                 flush_sig = cfg.out_dir / "flush.signal"
                 if flush_sig.exists():

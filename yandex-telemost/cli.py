@@ -23,6 +23,7 @@ _SUBCOMMANDS = (
     ("join", "Join a Yandex Telemost URL and transcribe voices per participant"),
     ("status", "Show current Telemost bot state and detected participants"),
     ("transcript", "Print dialogue transcript (dialogue / markdown / segments)"),
+    ("say", "Speak text aloud into the active Telemost meeting via TTS"),
     ("stop", "Flush utterances and leave the active Telemost meeting"),
 )
 
@@ -40,6 +41,9 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     p["transcript"].add_argument("--last", type=int, default=None)
     p["transcript"].add_argument("--format", choices=("dialogue", "markdown", "segments"), default="dialogue")
     p["transcript"].add_argument("--speaker", default=None)
+    p["say"].add_argument("text", help="Text to speak aloud in the meeting")
+    p["say"].add_argument("--voice", default=None, help="Silero voice (aidar, eugene, xenia, baya, kseniya)")
+    p["say"].add_argument("--wait-finish", action="store_true", help="Wait until speech finishes playing")
     subparser.set_defaults(func=telemost_command)
 
 
@@ -174,6 +178,15 @@ def _cmd_transcript(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_say(args: argparse.Namespace) -> int:
+    res = pm.say(
+        text=args.text,
+        voice=getattr(args, "voice", None),
+        wait_finish=bool(getattr(args, "wait_finish", False)),
+    )
+    return _print_json(res)
+
+
 def telemost_command(args: argparse.Namespace) -> int:
     sub = getattr(args, "telemost_command", None)
     dispatch = {
@@ -183,11 +196,12 @@ def telemost_command(args: argparse.Namespace) -> int:
         "join": _cmd_join,
         "status": lambda _a: _print_json(pm.status()),
         "transcript": _cmd_transcript,
+        "say": _cmd_say,
         "stop": lambda _a: _print_json(pm.stop(reason="hermes telemost stop")),
     }
     handler = dispatch.get(sub or "")
     if handler is None:
-        print("usage: hermes telemost {setup,install,auth,join,status,transcript,stop}")
+        print("usage: hermes telemost {setup,install,auth,join,status,transcript,say,stop}")
         return 2
     return handler(args)
 

@@ -184,7 +184,7 @@ def test_plugin_registration_and_tools_handlers(tmp_path: Path):
         tm_init.register(ctx)
     registered_tools = [c.kwargs["name"] for c in ctx.register_tool.call_args_list]
     assert set(registered_tools) == {
-        "telemost_join", "telemost_leave", "telemost_status", "telemost_transcript"
+        "telemost_join", "telemost_leave", "telemost_say", "telemost_status", "telemost_transcript"
     }
     ctx.register_hook.assert_called_once()
     assert ctx.register_hook.call_args.args[0] == "on_session_finalize"
@@ -618,3 +618,185 @@ def test_in_memory_wav_and_live_flush_handshake(tmp_path: Path):
     elapsed = time.time() - t0
     assert elapsed < 0.6
     assert not (out_dir / "flush.signal").exists()
+
+
+def test_synthesize_speech_wav_and_pm_say_handshake(tmp_path: Path):
+    import time
+
+    sample_wav = stt.pcm_to_wav_bytes(_make_tone_pcm(440.0, 0.5, sample_rate=24000), sample_rate=24000)
+    captured_req = {}
+
+    class _SileroMock(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            captured_req["body"] = json.loads(self.rfile.read(length).decode("utf-8"))
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(sample_wav)))
+            self.end_headers()
+            self.wfile.write(sample_wav)
+
+        def log_message(self, format: str, *args) -> None:
+            del format, args
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _SileroMock)
+    port = srv.server_address[1]
+    srv_th = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_th.start()
+    try:
+        wav_out, backend = stt.synthesize_speech_wav(
+            "Привет, коллеги!",
+            tts_url=f"http://127.0.0.1:{port}/tts",
+            voice="xenia",
+        )
+        assert wav_out == sample_wav
+        assert backend == "silero:xenia"
+        assert captured_req["body"]["speaker"] == "xenia"
+        assert captured_req["body"]["sample_rate"] == 24000
+    finally:
+        srv.shutdown()
+
+    # Verify pm.say() queues request JSON and resolves upon lastSayAckId
+    out_dir = tmp_path / "tm-say"
+    out_dir.mkdir(parents=True)
+    status_file = out_dir / "status.json"
+    status_file.write_text(
+        json.dumps({"inCall": True, "exited": False, "lastSayAckId": 0, "micState": "muted"}),
+        encoding="utf-8",
+    )
+    active_rec = {"pid": 23456, "pid_create_ms": 1, "meeting_id": "tm-say", "out_dir": str(out_dir)}
+
+    def _fake_bot_speaker():
+        say_q = out_dir / "say_queue"
+        for _ in range(50):
+            files = sorted(say_q.glob("*.json")) if say_q.is_dir() else []
+            if files:
+                payload = json.loads(files[0].read_text(encoding="utf-8"))
+                files[0].unlink(missing_ok=True)
+                status_file.write_text(
+                    json.dumps({
+                        "inCall": True,
+                        "exited": False,
+                        "lastSayAckId": payload["id"],
+                        "lastSayDurationSec": 1.25,
+                        "lastSayError": None,
+                        "ttsBackend": "silero:aidar",
+                        "micState": "speaking",
+                        "utterancesSpoken": 1,
+                    }),
+                    encoding="utf-8",
+                )
+                return
+            time.sleep(0.01)
+
+    threading.Thread(target=_fake_bot_speaker, daemon=True).start()
+    with patch.object(pm, "_read_active", return_value=active_rec), patch.object(
+        pm, "_pid_is_recorded_bot", return_value=True
+    ):
+        res = json.loads(tools.handle_telemost_say({"text": "Всем привет в Телемосте!"}))
+    assert res["success"] is True
+    assert res["spoken"] == "Всем привет в Телемосте!"
+    assert res["durationSec"] == 1.25
+    assert res["ttsBackend"] == "silero:aidar"
+
+
+def test_webaudio_virtual_mic_webrtc_loopback_in_chromium():
+    import base64
+    import time
+
+    chrom = bot.find_chromium_executable()
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        pytest.skip("playwright not installed")
+    if not chrom:
+        pytest.skip("chromium binary not installed")
+
+    wav_24k = stt.pcm_to_wav_bytes(_make_tone_pcm(440.0, 0.7, sample_rate=24000), sample_rate=24000)
+    b64_wav = base64.b64encode(wav_24k).decode("ascii")
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(
+            headless=True,
+            executable_path=chrom,
+            args=[
+                "--use-fake-ui-for-media-stream",
+                "--use-fake-device-for-media-stream",
+                "--autoplay-policy=no-user-gesture-required",
+                "--disable-audio-output",
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+                "--disable-backgrounding-occluded-windows",
+            ],
+        )
+        try:
+            ctx = browser.new_context(permissions=["microphone"])
+            ctx.add_init_script(build_webrtc_init_script("Hermes Agent"))
+            p_pub = ctx.new_page()
+            p_sub = ctx.new_page()
+            for pg in (p_pub, p_sub):
+                pg.route(
+                    "http://127.0.0.1:19999/**",
+                    lambda r: r.fulfill(status=200, content_type="text/html", body="<html><body>tts-webrtc-loopback</body></html>"),
+                )
+            p_pub.goto("http://127.0.0.1:19999/pub", wait_until="domcontentloaded")
+            p_sub.goto("http://127.0.0.1:19999/sub", wait_until="domcontentloaded")
+
+            offer = p_pub.evaluate(
+                """async () => {
+                    window._pubCands = [];
+                    const pc = new RTCPeerConnection();
+                    window._pubPc = pc;
+                    pc.onicecandidate = (e) => { if (e.candidate) window._pubCands.push(e.candidate.toJSON()); };
+                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    window._pubStream = stream;
+                    for (const t of stream.getAudioTracks()) pc.addTrack(t, stream);
+                    const off = await pc.createOffer();
+                    await pc.setLocalDescription(off);
+                    await new Promise((r) => setTimeout(r, 150));
+                    return { sdp: pc.localDescription, cands: window._pubCands };
+                }"""
+            )
+            answer = p_sub.evaluate(
+                """async (data) => {
+                    window._subCands = [];
+                    const pc = new RTCPeerConnection();
+                    window._subPc = pc;
+                    pc.onicecandidate = (e) => { if (e.candidate) window._subCands.push(e.candidate.toJSON()); };
+                    pc.addEventListener('track', (ev) => {
+                        ev.track._hermesSpeaker = 'ListenerCheck';
+                    });
+                    await pc.setRemoteDescription(data.sdp);
+                    for (const c of data.cands) await pc.addIceCandidate(c);
+                    const ans = await pc.createAnswer();
+                    await pc.setLocalDescription(ans);
+                    await new Promise((r) => setTimeout(r, 150));
+                    return { sdp: pc.localDescription, cands: window._subCands };
+                }""",
+                offer,
+            )
+            p_pub.evaluate(
+                """async (data) => {
+                    await window._pubPc.setRemoteDescription(data.sdp);
+                    for (const c of data.cands) await window._pubPc.addIceCandidate(c);
+                }""",
+                answer,
+            )
+            time.sleep(0.35)
+            # Before speech: silent virtual mic must NOT emit Chrome's fake-mic beep
+            pre_drain = p_sub.evaluate("window.__hermesTelemostDrain()")
+            assert len(pre_drain["utterances"]) == 0
+
+            play_info = p_pub.evaluate(
+                "(b64) => window.__hermesTelemostPlayWavBase64(b64, { warmupSec: 0.05 })",
+                b64_wav,
+            )
+            assert play_info["ok"] is True
+            assert play_info["sendersReady"] >= 1
+            time.sleep(1.35)
+            p_sub.evaluate("window.__hermesTelemostFlushAll()")
+            post_drain = p_sub.evaluate("window.__hermesTelemostDrain()")
+            assert len(post_drain["utterances"]) >= 1
+            assert post_drain["utterances"][0]["speaker"] == "ListenerCheck"
+        finally:
+            browser.close()

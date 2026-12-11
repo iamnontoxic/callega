@@ -89,6 +89,22 @@ TELEMOST_LEAVE_SCHEMA = _schema(
     {},
 )
 
+TELEMOST_SAY_SCHEMA = _schema(
+    "telemost_say",
+    "Speak text aloud into the active Yandex Telemost meeting using local Silero TTS (or Hermes TTS "
+    "fallback) over an in-browser WebAudio virtual microphone (no VB-Cable needed). Automatically "
+    "unmutes the bot's microphone before speaking and re-mutes once playback finishes.",
+    {
+        "text": _str("Text to speak aloud in the Telemost call. Required."),
+        "voice": _str("Optional Silero voice: 'aidar' (default male), 'eugene', 'xenia', 'baya', or 'kseniya'."),
+        "wait_finish": {
+            "type": "boolean",
+            "description": "Wait until full audio playback finishes before returning (default false: returns as soon as WebAudio playback starts).",
+        },
+    },
+    required=["text"],
+)
+
 
 def _json(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False)
@@ -155,4 +171,14 @@ def handle_telemost_transcript(args: dict[str, Any], **_kw: Any) -> str:
 def handle_telemost_leave(args: dict[str, Any], **_kw: Any) -> str:
     del args
     res = pm.stop(reason="agent called telemost_leave")
+    return _json({"success": bool(res.get("ok")), **res})
+
+
+def handle_telemost_say(args: dict[str, Any], **_kw: Any) -> str:
+    text = str(args.get("text") or "").strip()
+    if not text:
+        return _err("text is required")
+    voice = str(args["voice"]).strip() if args.get("voice") else None
+    wait_finish = bool(args.get("wait_finish", False))
+    res = pm.say(text=text, voice=voice, wait_finish=wait_finish)
     return _json({"success": bool(res.get("ok")), **res})
