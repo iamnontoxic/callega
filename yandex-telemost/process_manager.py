@@ -94,8 +94,8 @@ def _plugin_settings() -> dict[str, str]:
         "stt_url": "http://127.0.0.1:8765/v1/audio/transcriptions",
         "stt_model": "gigaam-v4",
         "language": "ru",
-        "tts_url": "http://127.0.0.1:8771/tts",
-        "tts_voice": "aidar",
+        "tts_url": "http://127.0.0.1:8774/tts",
+        "tts_voice": "ru_m5",
     }
     try:
         from hermes_cli.config import load_config_readonly
@@ -389,7 +389,7 @@ def say(
     *,
     voice: Optional[str] = None,
     wait_finish: bool = False,
-    timeout: float = 25.0,
+    timeout: float = 35.0,
 ) -> dict[str, Any]:
     """Enqueue *text* to be synthesized and spoken aloud in the active Telemost meeting."""
     clean_text = (text or "").strip()

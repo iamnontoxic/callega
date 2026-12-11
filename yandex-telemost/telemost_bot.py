@@ -23,6 +23,7 @@ from .stt_pipeline import (
     SttTranscriber,
     UtteranceSegment,
     synthesize_speech_wav,
+    warmup_tts,
 )
 from .webrtc_injector import build_webrtc_init_script
 
@@ -432,7 +433,7 @@ def _set_mic_muted(page, want_muted: bool) -> Optional[str]:
     return res
 
 
-def _play_wav_in_call_frame(page, audio_bytes: bytes) -> dict[str, Any]:
+def _play_wav_in_call_frame(page, audio_bytes: bytes, *, warmup_sec: float = 0.05) -> dict[str, Any]:
     b64_audio = base64.b64encode(audio_bytes).decode("ascii")
     frames = _candidate_call_frames(page) or _all_live_frames(page)
     ordered = sorted(frames, key=lambda f: 0 if _is_call_child_frame(page, f) else 1)
@@ -440,8 +441,8 @@ def _play_wav_in_call_frame(page, audio_bytes: bytes) -> dict[str, Any]:
     for fr in ordered:
         res = _quiet(
             fr.evaluate,
-            "(b64) => window.__hermesTelemostPlayWavBase64 ? window.__hermesTelemostPlayWavBase64(b64) : null",
-            b64_audio,
+            "({ b64, warmupSec }) => window.__hermesTelemostPlayWavBase64 ? window.__hermesTelemostPlayWavBase64(b64, { warmupSec }) : null",
+            {"b64": b64_audio, "warmupSec": float(warmup_sec)},
         )
         if isinstance(res, dict):
             if res.get("ok"):
@@ -619,8 +620,8 @@ def _config_from_env() -> SimpleNamespace:
         language=env("HERMES_TELEMOST_LANGUAGE", "ru").strip(),
         stt_url=env("HERMES_TELEMOST_STT_URL", "http://127.0.0.1:8765/v1/audio/transcriptions").strip(),
         stt_model=env("HERMES_TELEMOST_STT_MODEL", "gigaam-v4").strip(),
-        tts_url=env("HERMES_TELEMOST_TTS_URL", "http://127.0.0.1:8771/tts").strip(),
-        tts_voice=env("HERMES_TELEMOST_TTS_VOICE", "aidar").strip() or "aidar",
+        tts_url=env("HERMES_TELEMOST_TTS_URL", "http://127.0.0.1:8774/tts").strip(),
+        tts_voice=env("HERMES_TELEMOST_TTS_VOICE", "ru_m5").strip() or "ru_m5",
         save_wavs=env("HERMES_TELEMOST_SAVE_WAVS", "1").lower() not in {"0", "false", "no"},
         lobby_timeout=float(env("HERMES_TELEMOST_LOBBY_TIMEOUT", "300")),
     )
@@ -703,6 +704,12 @@ def run_bot() -> int:
     transcriber = SttTranscriber(
         stt_url=cfg.stt_url, stt_model=cfg.stt_model, language=cfg.language
     )
+    threading.Thread(
+        target=warmup_tts,
+        args=(cfg.tts_url,),
+        name="telemost-tts-warmup",
+        daemon=True,
+    ).start()
 
     stop_flag = {"stop": False}
     _sigs = [signal.SIGTERM, signal.SIGINT]
@@ -910,13 +917,33 @@ def run_bot() -> int:
                             state.set(lastSayAckId=req_id, lastSayError="empty text")
                             continue
                         try:
-                            audio_bytes, tts_backend = synthesize_speech_wav(
-                                say_text, tts_url=cfg.tts_url, voice=say_voice
+                            synth_box: dict[str, Any] = {}
+
+                            def _run_synth(txt: str = say_text, vc: str = say_voice) -> None:
+                                try:
+                                    synth_box["res"] = synthesize_speech_wav(
+                                        txt, tts_url=cfg.tts_url, voice=vc
+                                    )
+                                except Exception as s_exc:
+                                    synth_box["err"] = s_exc
+
+                            synth_th = threading.Thread(
+                                target=_run_synth, name="telemost-tts-synth", daemon=True
                             )
+                            synth_th.start()
                             mic_act = _set_mic_muted(page, False)
+                            unmuted_at = time.time()
+                            synth_th.join()
+                            if "err" in synth_box:
+                                if mic_act == "clicked_unmute":
+                                    _set_mic_muted(page, True)
+                                raise synth_box["err"]
+                            audio_bytes, tts_backend = synth_box["res"]
                             if mic_act == "clicked_unmute":
-                                time.sleep(0.24)
-                            play_res = _play_wav_in_call_frame(page, audio_bytes)
+                                rem_wait = 0.18 - (time.time() - unmuted_at)
+                                if rem_wait > 0:
+                                    time.sleep(rem_wait)
+                            play_res = _play_wav_in_call_frame(page, audio_bytes, warmup_sec=0.05)
                             dur_s = float(play_res.get("durationSec") or 0.0)
                             sched_s = float(play_res.get("scheduledSec") or (dur_s + 0.35))
                             speaking_until = max(
@@ -976,7 +1003,7 @@ def run_bot() -> int:
                     state.set(flushAckAt=time.time(), utterancesPending=utt_queue.qsize())
                 else:
                     _drain_page_utterances(page, utt_queue, state, flush_first=False)
-                time.sleep(0.18)
+                time.sleep(0.08)
 
             if _stop_requested(stop_flag, cfg.out_dir) and not state.get("leaveReason"):
                 _log("Stop signal received; flushing audio tracks and leaving meeting")

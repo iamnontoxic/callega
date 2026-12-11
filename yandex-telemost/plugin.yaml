@@ -40,11 +40,11 @@ config_schema:
     description: Language hint for speech recognition (e.g. ru, en).
   tts_url:
     type: str
-    default: "http://127.0.0.1:8771/tts"
-    label: Local Silero TTS URL
-    description: Local Silero HTTP TTS endpoint for telemost_say. Falls back to Hermes built-in TTS when unreachable.
+    default: "http://127.0.0.1:8774/tts"
+    label: Local TeraTTS v2 / HTTP TTS URL
+    description: "Local TeraTTS v2 HTTP endpoint (127.0.0.1:8774/tts, 24 kHz WAV + RUAccent). Falls back to Silero (8771) and Hermes built-in TTS."
   tts_voice:
     type: str
-    default: "aidar"
+    default: "ru_m5"
     label: Default TTS Voice
-    description: Silero voice speaker identifier (aidar, eugene, xenia, baya, kseniya).
+    description: "Default TTS voice speaker identifier (TeraTTS v2: ru_m5, ru_f1, ru_f2, ru_m1, eng_f3..eng_m4; Silero: aidar, eugene, xenia, baya, kseniya)."

@@ -400,57 +400,142 @@ class SttTranscriber:
         return s
 
 
+_TERATTS_VOICES = (
+    "ru_m5", "ru_f1", "ru_f2", "ru_m1",
+    "eng_f3", "eng_f4_whisper", "eng_f5", "eng_m2_whisper", "eng_m3", "eng_m4",
+)
 _SILERO_VOICES = ("aidar", "eugene", "xenia", "baya", "kseniya")
+_DEFAULT_TERATTS_URL = "http://127.0.0.1:8774/tts"
+_DEFAULT_SILERO_URL = "http://127.0.0.1:8771/tts"
+
+
+def warmup_tts(tts_url: str = _DEFAULT_TERATTS_URL, timeout: float = 35.0) -> bool:
+    """Pre-warm the local TeraTTS v2 worker so first synthesis runs at ~0.6s warm speed."""
+    eff_url = (tts_url or "").strip()
+    if not eff_url or ":8771" in eff_url or "silero" in eff_url.lower():
+        return False
+    warmup_url = eff_url[:-4] + "/warmup" if eff_url.endswith("/tts") else eff_url.rstrip("/") + "/warmup"
+    try:
+        status, _raw = _http_post_keepalive(
+            warmup_url,
+            b"{}",
+            {"Content-Type": "application/json"},
+            timeout=timeout,
+        )
+        return status == 200
+    except Exception:
+        return False
 
 
 def synthesize_speech_wav(
     text: str,
     *,
-    tts_url: str = "http://127.0.0.1:8771/tts",
-    voice: str = "aidar",
-    timeout: float = 25.0,
+    tts_url: str = _DEFAULT_TERATTS_URL,
+    voice: str = "ru_m5",
+    timeout: float = 35.0,
 ) -> tuple[bytes, str]:
-    """Synthesize Russian/multilingual speech into audio bytes (WAV or MP3/OGG fallback).
+    """Synthesize Russian/multilingual speech into audio bytes (24 kHz PCM16 WAV or fallback).
 
-    Tries the local Silero TTS server (:8771/tts -> 24 kHz PCM16 WAV) first with zero
-    cloud/ffmpeg dependency, then falls back to Hermes' built-in TTS tool if configured.
-    Returns ``(audio_bytes, backend_tag)``.
+    Tries local TeraTTS v2 (:8774/tts -> 24 kHz PCM16 WAV with native RUAccent, default voice
+    ``ru_m5``) first, then falls back to local Silero (:8771/tts) and Hermes' built-in TTS tool.
+    Returns ``(audio_bytes, backend_tag)`` matching ``teratts:<voice>``, ``silero:<voice>``, or ``hermes:tts``.
     """
     clean_text = re.sub(r"\s+", " ", (text or "")).strip()
     if not clean_text:
         raise ValueError("TTS text is empty")
 
     errors: list[str] = []
-    eff_voice = (voice or "aidar").strip().lower()
-    if eff_voice not in _SILERO_VOICES:
-        eff_voice = "aidar"
-
+    raw_voice = (voice or "ru_m5").strip().lower()
     eff_url = (tts_url or "").strip()
+
+    def _try_teratts(url: str, spk: str) -> Optional[tuple[bytes, str]]:
+        eff_spk = spk if spk in _TERATTS_VOICES else "ru_m5"
+        payload = json.dumps(
+            {
+                "text": clean_text,
+                "speaker": eff_spk,
+                "sample_rate": 24000,
+                "russian_stress": True,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        _status, raw = _http_post_keepalive(
+            url,
+            payload,
+            {"Content-Type": "application/json; charset=utf-8"},
+            timeout=timeout,
+        )
+        if len(raw) > 44 and raw[:4] == b"RIFF":
+            return raw, f"teratts:{eff_spk}"
+        errors.append(f"teratts_invalid_wav({len(raw)}B)")
+        return None
+
+    def _try_silero(url: str, spk: str) -> Optional[tuple[bytes, str]]:
+        eff_spk = spk if spk in _SILERO_VOICES else "aidar"
+        payload = json.dumps(
+            {
+                "text": clean_text,
+                "speaker": eff_spk,
+                "sample_rate": 24000,
+                "put_accent": True,
+                "put_yo": True,
+                "put_stress_homographs": True,
+                "put_yo_homographs": True,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        _status, raw = _http_post_keepalive(
+            url,
+            payload,
+            {"Content-Type": "application/json"},
+            timeout=min(timeout, 15.0),
+        )
+        if len(raw) > 44 and raw[:4] == b"RIFF":
+            return raw, f"silero:{eff_spk}"
+        errors.append(f"silero_invalid_wav({len(raw)}B)")
+        return None
+
     if eff_url:
-        try:
-            payload = json.dumps(
-                {
-                    "text": clean_text,
-                    "speaker": eff_voice,
-                    "sample_rate": 24000,
-                    "put_accent": True,
-                    "put_yo": True,
-                    "put_stress_homographs": True,
-                    "put_yo_homographs": True,
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-            _status, raw = _http_post_keepalive(
-                eff_url,
-                payload,
-                {"Content-Type": "application/json"},
-                timeout=timeout,
-            )
-            if len(raw) > 44 and raw[:4] == b"RIFF":
-                return raw, f"silero:{eff_voice}"
-            errors.append(f"silero_invalid_wav({len(raw)}B)")
-        except Exception as exc:
-            errors.append(f"silero_http({exc})")
+        explicit_silero = (
+            ":8771" in eff_url
+            or "silero" in eff_url.lower()
+            or (raw_voice in _SILERO_VOICES and ":8774" not in eff_url and "teratts" not in eff_url.lower())
+        )
+        if explicit_silero:
+            try:
+                hit = _try_silero(eff_url, raw_voice)
+                if hit is not None:
+                    return hit
+            except Exception as exc:
+                errors.append(f"silero_http({exc})")
+        elif raw_voice in _SILERO_VOICES and ":8774" in eff_url:
+            # Caller explicitly asked for a Silero voice while default TeraTTS URL is configured
+            try:
+                hit = _try_silero(_DEFAULT_SILERO_URL, raw_voice)
+                if hit is not None:
+                    return hit
+            except Exception as exc:
+                errors.append(f"silero_http({exc})")
+            try:
+                hit = _try_teratts(eff_url, "ru_m5")
+                if hit is not None:
+                    return hit
+            except Exception as exc:
+                errors.append(f"teratts_http({exc})")
+        else:
+            try:
+                hit = _try_teratts(eff_url, raw_voice)
+                if hit is not None:
+                    return hit
+            except Exception as exc:
+                errors.append(f"teratts_http({exc})")
+            if ":8774" in eff_url or "teratts" in eff_url.lower():
+                try:
+                    hit = _try_silero(_DEFAULT_SILERO_URL, raw_voice)
+                    if hit is not None:
+                        return hit
+                except Exception as exc:
+                    errors.append(f"silero_fallback({exc})")
 
     try:
         from tools.tts_tool import text_to_speech_tool

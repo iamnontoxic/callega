@@ -24,7 +24,7 @@ metadata:
 | `telemost_join` | `url`, `guest_name?`, `duration?`, `language?`, `save_participant_wavs?`, `headed?`, `use_saved_auth?` | Подключиться к встрече в фоне |
 | `telemost_status` | — | Статус звонка, участники, число дорожек и реплик |
 | `telemost_transcript` | `last?`, `format?` (`dialogue` / `markdown` / `segments`), `speaker?` | Прочитать готовую транскрибацию диалога |
-| `telemost_say` | `text`, `voice?` (`aidar`/`eugene`/`xenia`/`baya`/`kseniya`), `wait_finish?` | Произнести реплику голосом во встрече через Silero TTS и WebAudio-микрофон (с авто-unmute/mute) |
+| `telemost_say` | `text`, `voice?` (`ru_m5` default / `ru_f1` / `ru_f2` / `ru_m1` / Silero), `wait_finish?` | Произнести реплику голосом во встрече через TeraTTS v2 (`ru_m5`) и WebAudio-микрофон (с параллельным авто-unmute/mute) |
 | `telemost_leave` | — | Дотранскрибировать текущие фразы, выйти со встречи и финализировать файлы |
 
 ## Порядок работы агента

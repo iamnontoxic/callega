@@ -653,6 +653,20 @@ def test_synthesize_speech_wav_and_pm_say_handshake(tmp_path: Path):
         assert backend == "silero:xenia"
         assert captured_req["body"]["speaker"] == "xenia"
         assert captured_req["body"]["sample_rate"] == 24000
+
+        # TeraTTS v2 default voice ru_m5 + RUAccent russian_stress + warmup_tts
+        captured_req.clear()
+        wav_tera, backend_tera = stt.synthesize_speech_wav(
+            "Привет, это TeraTTS v2!",
+            tts_url=f"http://127.0.0.1:{port}/tts",
+            voice="ru_m5",
+        )
+        assert wav_tera == sample_wav
+        assert backend_tera == "teratts:ru_m5"
+        assert captured_req["body"]["speaker"] == "ru_m5"
+        assert captured_req["body"]["sample_rate"] == 24000
+        assert captured_req["body"]["russian_stress"] is True
+        assert stt.warmup_tts(f"http://127.0.0.1:{port}/tts", timeout=3.0) is True
     finally:
         srv.shutdown()
 

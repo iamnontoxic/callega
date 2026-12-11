@@ -42,7 +42,7 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     p["transcript"].add_argument("--format", choices=("dialogue", "markdown", "segments"), default="dialogue")
     p["transcript"].add_argument("--speaker", default=None)
     p["say"].add_argument("text", help="Text to speak aloud in the meeting")
-    p["say"].add_argument("--voice", default=None, help="Silero voice (aidar, eugene, xenia, baya, kseniya)")
+    p["say"].add_argument("--voice", default=None, help="TTS voice (TeraTTS: ru_m5 [default], ru_f1, ru_f2, ru_m1; Silero: aidar, eugene, xenia)")
     p["say"].add_argument("--wait-finish", action="store_true", help="Wait until speech finishes playing")
     subparser.set_defaults(func=telemost_command)
 
