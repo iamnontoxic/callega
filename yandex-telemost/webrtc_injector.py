@@ -36,33 +36,40 @@ _WEBRTC_TEMPLATE = r"""
 
   const BOT_NAME = (__HERMES_BOT_GUEST_NAME__ || 'Hermes Agent').trim().toLowerCase();
   const SAMPLE_RATE = 16000;
-  const FRAME_SIZE = 2048; // ~128ms at 16kHz for low-latency real-time capture
+  const FRAME_SIZE = 1024; // 64ms at 16kHz for responsive VAD & barge-in
   const FRAME_MS = (FRAME_SIZE / SAMPLE_RATE) * 1000;
   const SPEECH_START_RMS = 0.008;
   const SPEECH_CONT_RMS = 0.0045;
-  const SILENCE_SPLIT_MS = 480;
-  const MAX_UTTERANCE_MS = 9000;
+  const SILENCE_SPLIT_MS = 680; // ~680ms pause (650-750ms window so slow speech is not cut on breaths)
+  const MAX_UTTERANCE_MS = 12000;
   const MIN_VOICED_MS = 220;
-  const PREROLL_FRAMES = 3;
+  const PREROLL_MS = 300; // ~300ms circular PCM pre-roll buffer (250-320ms window)
+  const PREROLL_BYTES = Math.round(SAMPLE_RATE * (PREROLL_MS / 1000)) * 2;
 
   const state = {
     seq: 0,
     pcs: [],
     selfParticipantId: '',
-    goloomPeers: new Map(),    // participantId -> {id, name, sendAudio, sendVideo}
-    goloomVadUntil: new Map(), // participantId -> expiryMs
-    csrcNames: new Map(),      // String(csrc) -> name (sticky per-participant RTP CSRC)
-    nameToCsrc: new Map(),     // name -> String(csrc)
+    goloomPeers: new Map(),         // participantId -> {id, name, sendAudio, sendVideo}
+    goloomVadUntil: new Map(),      // participantId -> expiryMs
+    goloomVadTs: new Map(),         // participantId -> lastVadTrueMs
+    goloomCurrentVadPids: new Set(),// participantIds with vad===true in latest slotsConfig
+    goloomCurrentVadTs: 0,
+    goloomAudioSlotPeers: new Map(),// audio mid -> {pid, name, vad, ts}
+    csrcNames: new Map(),           // String(csrc) -> name (per-participant RTP CSRC)
+    nameToCsrc: new Map(),          // name -> String(csrc)
+    sharedCsrcs: new Set(),         // CSRCs observed multiplexing multiple speakers
+    explicitSpeakerMap: new Map(),  // explicit test/bridge registrations
     lastUnboundCsrc: { csrc: '', ts: 0 },
     domUnmutedPeers: new Set(),
     localTrackIds: new Set(),
-    capturedTracks: new Map(), // track.id -> TrackRecorder
+    capturedTracks: new Map(),      // track.id -> TrackRecorder
     utteranceQueue: [],
-    peerNames: new Map(),      // peerId -> name
-    streamNames: new Map(),    // streamId -> name
-    trackNames: new Map(),     // trackId -> name
-    midNames: new Map(),       // mid -> name
-    ssrcNames: new Map(),      // String(ssrc) -> name
+    peerNames: new Map(),           // peerId -> name
+    streamNames: new Map(),         // streamId -> name (non-pooled tracks only)
+    trackNames: new Map(),          // trackId -> name (non-pooled tracks only)
+    midNames: new Map(),            // mid -> name (non-pooled tracks only)
+    ssrcNames: new Map(),           // String(ssrc) -> name (non-pooled tracks only)
     domParticipants: new Set(),
     fallbackOrder: new Map(),  // stable key -> 'Участник N'
     fallbackCounter: 0,
@@ -91,10 +98,28 @@ _WEBRTC_TEMPLATE = r"""
     return /^Участник \d+$/.test(String(name || ''));
   }
 
-  function bindCsrc(csrc, name) {
+  function isPooledGoloomMid(mid) {
+    return /^audio(?:[_-]|$)/i.test(String(mid || '').trim());
+  }
+
+  function isPooledGoloomTrack(rec, activeCsrc) {
+    if (rec && isPooledGoloomMid(rec.mid)) return true;
+    if (state.goloomPeers.size > 0) return true;
+    if (activeCsrc && state.sharedCsrcs.has(String(activeCsrc))) return true;
+    return false;
+  }
+
+  function bindCsrc(csrc, name, opts) {
     const clean = cleanName(name);
     if (!csrc || !clean || isFallbackName(clean)) return;
     const key = String(csrc);
+    if (state.sharedCsrcs.has(key)) return;
+    const allowRotate = !!(opts && opts.allowRotate);
+    const prevKeyForName = state.nameToCsrc.get(clean);
+    if (prevKeyForName && prevKeyForName !== key) {
+      if (!allowRotate) return;
+      state.csrcNames.delete(prevKeyForName);
+    }
     state.csrcNames.set(key, clean);
     state.nameToCsrc.set(clean, key);
     for (const u of state.utteranceQueue) {
@@ -105,6 +130,9 @@ _WEBRTC_TEMPLATE = r"""
     state.capturedTracks.forEach((r) => {
       if (r.active && r.activeCsrcInUtterance === key) {
         r.speakerVotes.set(clean, (r.speakerVotes.get(clean) || 0) + 4.0);
+        if (!r.activeSpeakerInUtterance || isFallbackName(r.activeSpeakerInUtterance)) {
+          r.activeSpeakerInUtterance = clean;
+        }
       }
     });
   }
@@ -308,12 +336,14 @@ _WEBRTC_TEMPLATE = r"""
   // 2. Passive WebSocket / SDP / DataChannel signaling sniffer for Yandex Telemost (Goloom)
   function indexSdpMetadata(sdp) {
     if (typeof sdp !== 'string' || sdp.length < 20) return;
+    if (state.goloomPeers.size > 0) return;
     const sections = sdp.split(/\r?\nm=/);
     for (let i = 1; i < sections.length; i++) {
       const sec = sections[i];
       if (!sec.startsWith('audio ')) continue;
       const midMatch = sec.match(/(?:^|\r?\n)a=mid:([^\r\n]+)/);
       const mid = midMatch ? midMatch[1].trim() : '';
+      if (isPooledGoloomMid(mid)) continue;
       const msidMatch = sec.match(/(?:^|\r?\n)a=msid:([^\s\r\n]+)(?:\s+([^\r\n]+))?/);
       const streamId = msidMatch ? msidMatch[1].trim() : '';
       const trackId = (msidMatch && msidMatch[2]) ? msidMatch[2].trim() : '';
@@ -339,6 +369,9 @@ _WEBRTC_TEMPLATE = r"""
 
   function indexSignalingObject(obj, inheritedName, depth) {
     if (!obj || typeof obj !== 'object' || depth > 9) return;
+    if (obj.slotsConfig || obj.updateDescription || obj.upsertDescription || obj.removeDescription || obj.hello) {
+      return;
+    }
     if (Array.isArray(obj)) {
       for (let i = 0; i < obj.length && i < 200; i++) {
         indexSignalingObject(obj[i], inheritedName, depth + 1);
@@ -363,30 +396,30 @@ _WEBRTC_TEMPLATE = r"""
     const name = directName || knownPeerName || inheritedName || '';
 
     if (name) {
-      if (peerId && (typeof peerId === 'string' || typeof peerId === 'number')) {
-        state.peerNames.set(String(peerId), name);
+      if (directName && peerId && (typeof peerId === 'string' || typeof peerId === 'number')) {
+        state.peerNames.set(String(peerId), directName);
       }
-      const streamId = obj.streamId || obj.stream_id || obj.mediaStreamId || obj.msid;
-      if (streamId && typeof streamId === 'string') {
-        state.streamNames.set(streamId.split(' ')[0], name);
-      }
-      const trackId = obj.trackId || obj.track_id || obj.audioTrackId;
-      if (trackId && typeof trackId === 'string') {
-        state.trackNames.set(trackId, name);
-      }
-      const mid = obj.mid !== undefined ? obj.mid : (obj.audioMid !== undefined ? obj.audioMid : (obj.audioSlot || obj.slot));
-      if (mid !== undefined && mid !== null && String(mid) !== '') {
-        const midStr = String(mid);
-        state.midNames.set(midStr, name);
-        if (!midStr.startsWith('audio_')) state.midNames.set('audio_' + midStr, name);
-      }
-      const ssrcs = [];
-      if (obj.ssrc !== undefined && obj.ssrc !== null) ssrcs.push(obj.ssrc);
-      if (obj.audioSsrc !== undefined && obj.audioSsrc !== null) ssrcs.push(obj.audioSsrc);
-      if (Array.isArray(obj.ssrcs)) ssrcs.push(...obj.ssrcs);
-      for (const s of ssrcs) {
-        if (typeof s === 'number' || (typeof s === 'string' && /^\d+$/.test(s))) {
-          state.ssrcNames.set(String(s), name);
+      if (state.goloomPeers.size === 0) {
+        const streamId = obj.streamId || obj.stream_id || obj.mediaStreamId || obj.msid;
+        if (streamId && typeof streamId === 'string') {
+          state.streamNames.set(streamId.split(' ')[0], name);
+        }
+        const trackId = obj.trackId || obj.track_id || obj.audioTrackId;
+        if (trackId && typeof trackId === 'string') {
+          state.trackNames.set(trackId, name);
+        }
+        const mid = obj.mid !== undefined ? obj.mid : obj.audioMid;
+        if (mid !== undefined && mid !== null && String(mid) !== '' && !isPooledGoloomMid(mid)) {
+          state.midNames.set(String(mid), name);
+        }
+        const ssrcs = [];
+        if (obj.ssrc !== undefined && obj.ssrc !== null) ssrcs.push(obj.ssrc);
+        if (obj.audioSsrc !== undefined && obj.audioSsrc !== null) ssrcs.push(obj.audioSsrc);
+        if (Array.isArray(obj.ssrcs)) ssrcs.push(...obj.ssrcs);
+        for (const s of ssrcs) {
+          if (typeof s === 'number' || (typeof s === 'string' && /^\d+$/.test(s))) {
+            state.ssrcNames.set(String(s), name);
+          }
         }
       }
     }
@@ -394,7 +427,6 @@ _WEBRTC_TEMPLATE = r"""
     for (const k of Object.keys(obj)) {
       const val = obj[k];
       if (val && typeof val === 'object') {
-        // Map dictionary keyed by peerId when entries carry display names or ssrcs
         indexSignalingObject(val, name, depth + 1);
       }
     }
@@ -408,11 +440,18 @@ _WEBRTC_TEMPLATE = r"""
     const nm = cleanName(rawName);
     if (!nm) return;
     const prev = state.goloomPeers.get(id);
-    const hasExplicitAudio = typeof p.sendAudio === 'boolean' || (p.meta && typeof p.meta.sendAudio === 'boolean');
-    const sendAudio = hasExplicitAudio
-      ? Boolean(p.sendAudio || (p.meta && p.meta.sendAudio))
-      : Boolean(prev && prev.sendAudio);
-    const sendVideo = Boolean(p.sendVideo || (p.meta && p.meta.sendVideo));
+    let sendAudio = Boolean(prev && prev.sendAudio);
+    if (typeof p.sendAudio === 'boolean') {
+      sendAudio = p.sendAudio;
+    } else if (p.meta && typeof p.meta.sendAudio === 'boolean') {
+      sendAudio = p.meta.sendAudio;
+    }
+    let sendVideo = Boolean(prev && prev.sendVideo);
+    if (typeof p.sendVideo === 'boolean') {
+      sendVideo = p.sendVideo;
+    } else if (p.meta && typeof p.meta.sendVideo === 'boolean') {
+      sendVideo = p.meta.sendVideo;
+    }
     state.goloomPeers.set(id, { id, name: nm, sendAudio, sendVideo });
     state.peerNames.set(id, nm);
   }
@@ -426,8 +465,17 @@ _WEBRTC_TEMPLATE = r"""
         state.goloomPeers.delete(sid);
         state.peerNames.delete(sid);
         state.goloomVadUntil.delete(sid);
+        state.goloomVadTs.delete(sid);
+        state.goloomCurrentVadPids.delete(sid);
       }
       return;
+    }
+    // Once Goloom SFU signaling is active, drop any pre-Goloom static track/mid/stream/ssrc guesses
+    if (state.goloomPeers.size === 0 && (msg.updateDescription || msg.upsertDescription || msg.slotsConfig)) {
+      state.trackNames.clear();
+      state.midNames.clear();
+      state.streamNames.clear();
+      state.ssrcNames.clear();
     }
     const now = Date.now();
     if (msg.updateDescription && Array.isArray(msg.updateDescription.description)) {
@@ -436,6 +484,8 @@ _WEBRTC_TEMPLATE = r"""
       for (const pid of prevIds) {
         state.peerNames.delete(pid);
         state.goloomVadUntil.delete(pid);
+        state.goloomVadTs.delete(pid);
+        state.goloomCurrentVadPids.delete(pid);
       }
       for (const p of msg.updateDescription.description) {
         upsertGoloomPeer(p);
@@ -457,41 +507,70 @@ _WEBRTC_TEMPLATE = r"""
         state.goloomPeers.delete(sid);
         state.peerNames.delete(sid);
         state.goloomVadUntil.delete(sid);
+        state.goloomVadTs.delete(sid);
+        state.goloomCurrentVadPids.delete(sid);
       }
     }
     if (msg.slotsConfig && typeof msg.slotsConfig === 'object') {
       const sc = msg.slotsConfig;
       const arrays = [sc.slots, sc.prevSlots, sc.nextSlots, sc.audioSlots, sc.videoSlots];
+      const vadTruePids = new Set();
+      const vadFalsePids = new Set();
       const vadNowNames = new Set();
       for (const arr of arrays) {
         if (!Array.isArray(arr)) continue;
         for (const s of arr) {
           if (!s || typeof s !== 'object' || s.selfView) continue;
-          const ref = s.participant || s.participantVideoByMid || s.participantScreenSharingByMid || s.participantScreenSharingByDataChannel;
+          const ref = s.participant || s.participantAudioByMid || s.participantVideoByMid || s.participantScreenSharingByMid || s.participantScreenSharingByDataChannel;
           const pid = ref && ref.participantId ? String(ref.participantId) : (typeof s.participantId === 'string' ? s.participantId : '');
           if (!pid || (state.selfParticipantId && pid === state.selfParticipantId)) continue;
           const peer = state.goloomPeers.get(pid);
           const nm = (peer && peer.name) || cleanName(state.peerNames.get(pid) || '');
+          const audioMid = (s.participantAudioByMid && s.participantAudioByMid.mid)
+            ? String(s.participantAudioByMid.mid)
+            : (isPooledGoloomMid(s.mid) ? String(s.mid) : '');
+          if (audioMid && nm) {
+            state.goloomAudioSlotPeers.set(audioMid, { pid, name: nm, vad: !!s.vad, ts: now });
+          }
           if (s.vad) {
-            state.goloomVadUntil.set(pid, now + 2200);
+            vadTruePids.add(pid);
             if (nm) {
               state.activeDomSpeakers.push({ name: nm, ts: now });
               vadNowNames.add(nm);
             }
-          } else if (state.goloomVadUntil.has(pid)) {
-            state.goloomVadUntil.set(pid, Math.min(state.goloomVadUntil.get(pid), now + 450));
-          }
-          if (s.participantVideoByMid && s.participantVideoByMid.mid && nm) {
-            state.midNames.set(String(s.participantVideoByMid.mid), nm);
+          } else {
+            vadFalsePids.add(pid);
           }
         }
       }
-      if (vadNowNames.size === 1 && state.lastUnboundCsrc.csrc && (now - state.lastUnboundCsrc.ts) < 1500 && !state.csrcNames.has(state.lastUnboundCsrc.csrc)) {
+      if (vadTruePids.size > 0) {
+        state.goloomCurrentVadPids = new Set(vadTruePids);
+        state.goloomCurrentVadTs = now;
+        vadTruePids.forEach((pid) => {
+          state.goloomVadUntil.set(pid, now + 2200);
+          state.goloomVadTs.set(pid, now);
+        });
+        vadFalsePids.forEach((pid) => {
+          if (!vadTruePids.has(pid)) {
+            state.goloomVadUntil.delete(pid);
+            const peer = state.goloomPeers.get(pid);
+            const pName = (peer && peer.name) || cleanName(state.peerNames.get(pid) || '');
+            if (pName) {
+              state.activeDomSpeakers = state.activeDomSpeakers.filter((x) => x.name !== pName);
+            }
+          }
+        });
+      } else if (vadFalsePids.size > 0) {
+        state.goloomCurrentVadPids.clear();
+        vadFalsePids.forEach((pid) => {
+          if (state.goloomVadUntil.has(pid)) {
+            state.goloomVadUntil.set(pid, Math.min(state.goloomVadUntil.get(pid), now + 350));
+          }
+        });
+      }
+      if (vadNowNames.size === 1 && state.lastUnboundCsrc.csrc && (now - state.lastUnboundCsrc.ts) < 1500 && !state.csrcNames.has(state.lastUnboundCsrc.csrc) && !state.sharedCsrcs.has(state.lastUnboundCsrc.csrc)) {
         const onlyVad = Array.from(vadNowNames)[0];
-        const existingCsrc = state.nameToCsrc.get(onlyVad);
-        if (!existingCsrc || existingCsrc === state.lastUnboundCsrc.csrc) {
-          bindCsrc(state.lastUnboundCsrc.csrc, onlyVad);
-        }
+        bindCsrc(state.lastUnboundCsrc.csrc, onlyVad, { allowRotate: true });
       }
     }
   }
@@ -585,14 +664,22 @@ _WEBRTC_TEMPLATE = r"""
         const so = el.srcObject;
         if (so && typeof so.getTracks === 'function') {
           so.getAudioTracks().forEach((t) => attachTrackRecorder(t, so, null, null));
-          const tileName = extractTileName(el);
-          if (tileName) {
-            if (so.id) state.streamNames.set(so.id, tileName);
-            so.getAudioTracks().forEach((t) => state.trackNames.set(t.id, tileName));
+          if (state.goloomPeers.size === 0 && String(el.tagName || '').toUpperCase() === 'VIDEO') {
+            const tileName = extractTileName(el);
+            if (tileName) {
+              so.getAudioTracks().forEach((t) => {
+                const rec = state.capturedTracks.get(t.id);
+                if (!isPooledGoloomTrack(rec, null)) {
+                  state.trackNames.set(t.id, tileName);
+                  if (so.id) state.streamNames.set(so.id, tileName);
+                }
+              });
+            }
           }
         }
       });
       const now = Date.now();
+      const domActiveNow = new Set();
       const gridTiles = document.querySelectorAll('.GoloomParticipantsRenderer > *');
       if (gridTiles.length > 0) {
         state.domParticipants.clear();
@@ -605,25 +692,34 @@ _WEBRTC_TEMPLATE = r"""
         if (nm) {
           state.domParticipants.add(nm);
           const isMuted = !!(tile.querySelector && tile.querySelector('[data-testid="micro-off-icon"], [data-test-id="micro-off-icon"], [class*="MicroOffIcon" i]'));
-          if (!isMuted) state.domUnmutedPeers.add(nm);
-          if (/(?:^|[_-])vad\b|speaking|activeSpeaker|talking|voice/i.test(cls) || (tile.querySelector && tile.querySelector('[class*="_VAD"], [class*="speaking" i], [class*="talking" i], [class*="voice" i]'))) {
-            state.activeDomSpeakers.push({ name: nm, ts: now });
+          if (!isMuted) {
+            state.domUnmutedPeers.add(nm);
+            if (/(?:^|[_-])vad(?:$|[_-]|[A-Z0-9])|speaking|activeSpeaker|talking/i.test(cls) || (tile.querySelector && tile.querySelector('[class*="_VAD"], [class*="-vad" i], [class*="speaking" i], [class*="activeSpeaker" i], [class*="talking" i], [data-speaking="true"]'))) {
+              domActiveNow.add(nm);
+            }
           }
         }
       });
       const speakingEls = document.querySelectorAll(
-        '[class*="_VAD"], [class*="speaking" i], [class*="activeSpeaker" i], [class*="talking" i], [data-speaking="true"]'
+        '[class*="_VAD"], [class*="-vad" i], [class*="speaking" i], [class*="activeSpeaker" i], [class*="talking" i], [data-speaking="true"]'
       );
       speakingEls.forEach((el) => {
         const nm = extractTileName(el) || cleanName((el.innerText || '').split(/\r?\n/)[0]);
-        if (nm) state.activeDomSpeakers.push({ name: nm, ts: now });
+        if (nm && (gridTiles.length === 0 || state.domUnmutedPeers.has(nm))) {
+          domActiveNow.add(nm);
+        }
       });
+      if (domActiveNow.size > 0) {
+        // Prune previous DOM speakers that no longer carry the active VAD border so speaker switches don't tie
+        state.activeDomSpeakers = state.activeDomSpeakers.filter((x) => domActiveNow.has(x.name));
+        domActiveNow.forEach((nm) => state.activeDomSpeakers.push({ name: nm, ts: now }));
+      }
       if (state.activeDomSpeakers.length > 40) {
-        state.activeDomSpeakers = state.activeDomSpeakers.filter((x) => now - x.ts < 5000);
+        state.activeDomSpeakers = state.activeDomSpeakers.filter((x) => now - x.ts < 3000);
       }
     } catch (_e) {}
   }
-  setInterval(scanDomParticipants, 500);
+  setInterval(scanDomParticipants, 250);
 
   // 4. WebAudio pipeline helpers
   function ensureAudioContext() {
@@ -680,10 +776,82 @@ _WEBRTC_TEMPLATE = r"""
     return btoa(binary);
   }
 
+  function pushPreroll(rec, pcm) {
+    rec.preroll.push(pcm);
+    rec.prerollBytes += pcm.byteLength;
+    while (rec.prerollBytes > PREROLL_BYTES && rec.preroll.length > 0) {
+      const overflow = rec.prerollBytes - PREROLL_BYTES;
+      const head = rec.preroll[0];
+      if (head.byteLength <= overflow) {
+        rec.preroll.shift();
+        rec.prerollBytes -= head.byteLength;
+      } else {
+        const cut = overflow - (overflow % 2);
+        if (cut > 0) {
+          rec.preroll[0] = head.subarray(cut);
+          rec.prerollBytes -= cut;
+        }
+        break;
+      }
+    }
+  }
+
+  function getGoloomPeerByName(name) {
+    const clean = cleanName(name);
+    if (!clean) return null;
+    let found = null;
+    state.goloomPeers.forEach((p) => {
+      if (!found && p.name === clean) found = p;
+    });
+    return found;
+  }
+
+  function getLiveVadCandidates(rec, now) {
+    const out = new Set();
+    if (state.goloomCurrentVadPids.size > 0 && (now - state.goloomCurrentVadTs) < 2400) {
+      state.goloomCurrentVadPids.forEach((pid) => {
+        const peer = state.goloomPeers.get(pid);
+        const nm = cleanName((peer && peer.name) || state.peerNames.get(pid) || '');
+        if (nm && !isFallbackName(nm) && (!peer || peer.sendAudio !== false)) out.add(nm);
+      });
+    } else {
+      state.goloomVadUntil.forEach((exp, pid) => {
+        if (exp > now) {
+          const peer = state.goloomPeers.get(pid);
+          const nm = cleanName((peer && peer.name) || state.peerNames.get(pid) || '');
+          if (nm && !isFallbackName(nm) && (!peer || peer.sendAudio !== false)) out.add(nm);
+        }
+      });
+    }
+    if (rec && rec.mid && state.goloomAudioSlotPeers.has(String(rec.mid))) {
+      const slot = state.goloomAudioSlotPeers.get(String(rec.mid));
+      if (slot && slot.vad && (now - slot.ts) < 2400 && cleanName(slot.name)) {
+        out.add(cleanName(slot.name));
+      }
+    }
+    for (const x of state.activeDomSpeakers) {
+      if ((now - x.ts) < 1500) {
+        const nm = cleanName(x.name);
+        if (nm && !isFallbackName(nm)) {
+          const peer = getGoloomPeerByName(nm);
+          if (!peer || peer.sendAudio !== false) out.add(nm);
+        }
+      }
+    }
+    return out;
+  }
+
   function resolveTrackSpeaker(rec, isVoiced) {
-    // 1. Explicit label set on track or stream (e.g. E2E test or Telemost metadata)
-    const direct = cleanName(rec.track._hermesSpeaker || (rec.stream && rec.stream._hermesSpeaker) || '');
-    if (direct) return { name: direct, ssrc: rec.lastSsrc, csrc: rec.lastCsrc || null };
+    // 1. Explicit label set on track/stream or via __hermesTelemostRegisterSpeaker
+    const direct = cleanName(
+      rec.track._hermesSpeaker
+      || (rec.stream && rec.stream._hermesSpeaker)
+      || state.explicitSpeakerMap.get(rec.track.id)
+      || (rec.mid && state.explicitSpeakerMap.get(String(rec.mid)))
+      || (rec.streamId && state.explicitSpeakerMap.get(rec.streamId))
+      || ''
+    );
+    if (direct) return { name: direct, ssrc: rec.lastSsrc, csrc: rec.lastCsrc || null, confident: true };
 
     const now = Date.now();
     // 2. Active RTP contributing/synchronization source (Goloom stamps per-speaker CSRC on pooled audio_AA/AB)
@@ -716,60 +884,98 @@ _WEBRTC_TEMPLATE = r"""
       } catch (_e) {}
     }
 
+    if (activeCsrc && state.explicitSpeakerMap.has(activeCsrc)) {
+      return { name: state.explicitSpeakerMap.get(activeCsrc), ssrc: activeCsrc, csrc: activeCsrc, confident: true };
+    }
+    if (activeSsrc && state.explicitSpeakerMap.has(activeSsrc)) {
+      return { name: state.explicitSpeakerMap.get(activeSsrc), ssrc: activeSsrc, csrc: activeCsrc, confident: true };
+    }
+
+    const pooled = isPooledGoloomTrack(rec, activeCsrc);
     const effectiveSrc = activeCsrc || activeSsrc;
+    const liveVadSet = getLiveVadCandidates(rec, now);
+    const singleLiveVad = liveVadSet.size === 1 ? Array.from(liveVadSet)[0] : '';
+
     if (activeCsrc) {
       rec.lastCsrc = activeCsrc;
       rec.lastSsrc = activeCsrc;
-      if (state.csrcNames.has(activeCsrc)) {
-        return { name: state.csrcNames.get(activeCsrc), ssrc: activeCsrc, csrc: activeCsrc };
+      if (!state.sharedCsrcs.has(activeCsrc) && state.csrcNames.has(activeCsrc)) {
+        const cachedName = state.csrcNames.get(activeCsrc);
+        const cachedPeer = pooled ? getGoloomPeerByName(cachedName) : null;
+        const peerMutedConflict = !!(cachedPeer && cachedPeer.sendAudio === false && (
+          singleLiveVad || Array.from(state.goloomPeers.values()).some((p) => p.sendAudio === true)
+        ));
+        const vadConflict = !!(pooled && singleLiveVad && singleLiveVad !== cachedName && (
+          !cachedPeer || !state.goloomCurrentVadPids.has(cachedPeer.id)
+        ));
+        if (peerMutedConflict || vadConflict) {
+          if (isVoiced && csrcFresh) {
+            state.sharedCsrcs.add(activeCsrc);
+            state.csrcNames.delete(activeCsrc);
+            if (state.nameToCsrc.get(cachedName) === activeCsrc) {
+              state.nameToCsrc.delete(cachedName);
+            }
+          }
+        } else {
+          return { name: cachedName, ssrc: activeCsrc, csrc: activeCsrc, confident: true };
+        }
       }
     } else if (activeSsrc) {
       rec.lastSsrc = activeSsrc;
-      if (state.ssrcNames.has(activeSsrc)) {
-        return { name: state.ssrcNames.get(activeSsrc), ssrc: activeSsrc, csrc: null };
+      if (!pooled && state.ssrcNames.has(activeSsrc)) {
+        return { name: state.ssrcNames.get(activeSsrc), ssrc: activeSsrc, csrc: null, confident: true };
       }
     }
 
-    // 3. Track ID / Mid / Stream ID mappings from signaling or DOM tile
-    if (state.trackNames.has(rec.track.id)) {
-      return { name: state.trackNames.get(rec.track.id), ssrc: effectiveSrc, csrc: activeCsrc };
-    }
-    if (rec.mid && state.midNames.has(String(rec.mid))) {
-      return { name: state.midNames.get(String(rec.mid)), ssrc: effectiveSrc, csrc: activeCsrc };
-    }
-    if (rec.streamId && state.streamNames.has(rec.streamId)) {
-      return { name: state.streamNames.get(rec.streamId), ssrc: effectiveSrc, csrc: activeCsrc };
-    }
-    if (rec.streamId && state.peerNames.has(rec.streamId)) {
-      return { name: state.peerNames.get(rec.streamId), ssrc: effectiveSrc, csrc: activeCsrc };
+    // 3. Static Track ID / Mid / Stream ID mappings (ONLY for non-pooled 1-track-per-peer streams)
+    if (!pooled) {
+      if (state.trackNames.has(rec.track.id)) {
+        return { name: state.trackNames.get(rec.track.id), ssrc: effectiveSrc, csrc: activeCsrc, confident: true };
+      }
+      if (rec.mid && state.midNames.has(String(rec.mid))) {
+        return { name: state.midNames.get(String(rec.mid)), ssrc: effectiveSrc, csrc: activeCsrc, confident: true };
+      }
+      if (rec.streamId && state.streamNames.has(rec.streamId)) {
+        return { name: state.streamNames.get(rec.streamId), ssrc: effectiveSrc, csrc: activeCsrc, confident: true };
+      }
+      if (rec.streamId && state.peerNames.has(rec.streamId)) {
+        return { name: state.peerNames.get(rec.streamId), ssrc: effectiveSrc, csrc: activeCsrc, confident: true };
+      }
     }
 
     function canAssignToCsrc(nm) {
       const c = cleanName(nm);
       if (!c || isFallbackName(c)) return false;
-      if (!activeCsrc) return true;
+      if (!activeCsrc || state.sharedCsrcs.has(activeCsrc)) return true;
       const bound = state.nameToCsrc.get(c);
       return !bound || bound === activeCsrc;
     }
 
     // 4. Goloom server VAD (slotsConfig.vad) + DOM _VAD active speaker
     const vadCandidates = new Set();
-    state.goloomVadUntil.forEach((exp, pid) => {
-      if (exp > now) {
-        const peer = state.goloomPeers.get(pid);
-        const nm = (peer && peer.name) || state.peerNames.get(pid) || '';
-        if (canAssignToCsrc(nm)) vadCandidates.add(cleanName(nm));
-      }
+    liveVadSet.forEach((nm) => {
+      if (canAssignToCsrc(nm)) vadCandidates.add(nm);
     });
-    for (const x of state.activeDomSpeakers) {
-      if ((now - x.ts) < 1800 && canAssignToCsrc(x.name)) {
-        vadCandidates.add(cleanName(x.name));
+    if (vadCandidates.size === 1 || (vadCandidates.size === 0 && singleLiveVad)) {
+      const chosen = vadCandidates.size === 1 ? Array.from(vadCandidates)[0] : singleLiveVad;
+      if (isVoiced && activeCsrc && csrcFresh && !state.sharedCsrcs.has(activeCsrc) && canAssignToCsrc(chosen)) {
+        bindCsrc(activeCsrc, chosen);
       }
+      return { name: chosen, ssrc: effectiveSrc, csrc: activeCsrc, confident: true };
     }
-    if (vadCandidates.size === 1) {
-      const chosen = Array.from(vadCandidates)[0];
-      if (isVoiced && activeCsrc && csrcFresh) bindCsrc(activeCsrc, chosen);
-      return { name: chosen, ssrc: effectiveSrc, csrc: activeCsrc };
+
+    // 4.5. Per-mid Goloom audio slot assignment (participantAudioByMid in slotsConfig)
+    if (rec.mid && state.goloomAudioSlotPeers.has(String(rec.mid))) {
+      const slotInfo = state.goloomAudioSlotPeers.get(String(rec.mid));
+      if (slotInfo && (now - slotInfo.ts) < 12000 && cleanName(slotInfo.name)) {
+        const slotPeer = getGoloomPeerByName(slotInfo.name);
+        if ((!slotPeer || slotPeer.sendAudio !== false) && canAssignToCsrc(slotInfo.name)) {
+          if (isVoiced && activeCsrc && csrcFresh && !state.sharedCsrcs.has(activeCsrc)) {
+            bindCsrc(activeCsrc, slotInfo.name);
+          }
+          return { name: cleanName(slotInfo.name), ssrc: effectiveSrc, csrc: activeCsrc, confident: true };
+        }
+      }
     }
 
     // 4a. Unambiguous single UNMUTED remote participant (Goloom sendAudio===true or DOM tile without micro-off-icon)
@@ -785,8 +991,8 @@ _WEBRTC_TEMPLATE = r"""
     }
     if (unmutedCandidates.size === 1) {
       const chosen = Array.from(unmutedCandidates)[0];
-      if (isVoiced && activeCsrc && csrcFresh) bindCsrc(activeCsrc, chosen);
-      return { name: chosen, ssrc: effectiveSrc, csrc: activeCsrc };
+      if (isVoiced && activeCsrc && csrcFresh && !state.sharedCsrcs.has(activeCsrc)) bindCsrc(activeCsrc, chosen);
+      return { name: chosen, ssrc: effectiveSrc, csrc: activeCsrc, confident: true };
     }
 
     // 4b. Unambiguous single remote participant in room (1-on-1 call with bot) + CSRC set-elimination
@@ -799,29 +1005,31 @@ _WEBRTC_TEMPLATE = r"""
     }
     if (remotePeers.size === 1) {
       const chosen = Array.from(remotePeers)[0];
-      if (isVoiced && activeCsrc && csrcFresh) bindCsrc(activeCsrc, chosen);
-      return { name: chosen, ssrc: effectiveSrc, csrc: activeCsrc };
+      if (isVoiced && activeCsrc && csrcFresh && !state.sharedCsrcs.has(activeCsrc)) bindCsrc(activeCsrc, chosen);
+      return { name: chosen, ssrc: effectiveSrc, csrc: activeCsrc, confident: true };
     }
-    if (activeCsrc) {
+    if (activeCsrc && !state.sharedCsrcs.has(activeCsrc)) {
       const unassignedPeers = [];
       remotePeers.forEach((nm) => {
         if (canAssignToCsrc(nm)) unassignedPeers.push(nm);
       });
-      if (unassignedPeers.length === 1) {
+      if (unassignedPeers.length === 1 && remotePeers.size >= 2) {
         const chosen = unassignedPeers[0];
         if (isVoiced && csrcFresh) bindCsrc(activeCsrc, chosen);
-        return { name: chosen, ssrc: effectiveSrc, csrc: activeCsrc };
+        return { name: chosen, ssrc: effectiveSrc, csrc: activeCsrc, confident: true };
       }
       if (isVoiced && csrcFresh && !state.csrcNames.has(activeCsrc)) {
         state.lastUnboundCsrc = { csrc: activeCsrc, ts: now };
       }
     }
 
-    // 5. Stable deterministic participant label per CSRC / SSRC / stream / track
-    const fallbackKey = activeCsrc
+    // 5. Stable deterministic participant label per CSRC / slot / SSRC / stream / track
+    const fallbackKey = (activeCsrc && !state.sharedCsrcs.has(activeCsrc))
       ? ('csrc:' + activeCsrc)
-      : (activeSsrc ? ('ssrc:' + activeSsrc) : (rec.streamId ? ('stream:' + rec.streamId) : ('track:' + rec.track.id)));
-    return { name: stableFallback(fallbackKey), ssrc: effectiveSrc, csrc: activeCsrc };
+      : (pooled
+          ? ('slot:' + (rec.mid || rec.track.id))
+          : (activeSsrc ? ('ssrc:' + activeSsrc) : (rec.streamId ? ('stream:' + rec.streamId) : ('track:' + rec.track.id))));
+    return { name: stableFallback(fallbackKey), ssrc: effectiveSrc, csrc: activeCsrc, confident: false };
   }
 
   function attachTrackRecorder(track, stream, receiver, transceiver) {
@@ -847,14 +1055,19 @@ _WEBRTC_TEMPLATE = r"""
       lastSsrc: null,
       lastCsrc: null,
       preroll: [],
+      prerollBytes: 0,
       active: false,
       chunks: [],
       voicedMs: 0,
       silenceMs: 0,
       totalMs: 0,
       startMs: 0,
+      lastVoicedMs: 0,
       activeSsrcInUtterance: null,
       activeCsrcInUtterance: null,
+      activeSpeakerInUtterance: '',
+      pendingSwitchSpeaker: '',
+      pendingSwitchFrames: 0,
       speakerVotes: new Map(), // name -> energy weight
       utterancesCount: 0,
       lastSpeaker: '',
@@ -895,21 +1108,27 @@ _WEBRTC_TEMPLATE = r"""
       const chunks = rec.chunks;
       const voicedMs = rec.voicedMs;
       const startMs = rec.startMs;
+      const speechEndMs = rec.lastVoicedMs || endMs;
       const votes = rec.speakerVotes;
       const csrcInUtt = rec.activeCsrcInUtterance;
+      const activeSpkInUtt = rec.activeSpeakerInUtterance;
       rec.active = false;
       rec.chunks = [];
       rec.voicedMs = 0;
       rec.silenceMs = 0;
       rec.totalMs = 0;
+      rec.lastVoicedMs = 0;
       rec.activeSsrcInUtterance = null;
       rec.activeCsrcInUtterance = null;
+      rec.activeSpeakerInUtterance = '';
+      rec.pendingSwitchSpeaker = '';
+      rec.pendingSwitchFrames = 0;
       rec.speakerVotes = new Map();
 
       if (voicedMs < MIN_VOICED_MS || chunks.length === 0) return;
 
       let bestSpeaker = '';
-      if (csrcInUtt && state.csrcNames.has(csrcInUtt)) {
+      if (csrcInUtt && !state.sharedCsrcs.has(csrcInUtt) && state.csrcNames.has(csrcInUtt)) {
         bestSpeaker = state.csrcNames.get(csrcInUtt);
       } else {
         let bestScore = -1;
@@ -923,10 +1142,13 @@ _WEBRTC_TEMPLATE = r"""
           }
         });
       }
+      if ((!bestSpeaker || isFallbackName(bestSpeaker)) && activeSpkInUtt && !isFallbackName(activeSpkInUtt)) {
+        bestSpeaker = activeSpkInUtt;
+      }
       if (!bestSpeaker) {
         bestSpeaker = resolveTrackSpeaker(rec, false).name;
       }
-      if (csrcInUtt && bestSpeaker && !isFallbackName(bestSpeaker) && !state.csrcNames.has(csrcInUtt)) {
+      if (csrcInUtt && !state.sharedCsrcs.has(csrcInUtt) && bestSpeaker && !isFallbackName(bestSpeaker) && !state.csrcNames.has(csrcInUtt)) {
         bindCsrc(csrcInUtt, bestSpeaker);
       }
       rec.lastSpeaker = bestSpeaker;
@@ -942,6 +1164,7 @@ _WEBRTC_TEMPLATE = r"""
         speaker: bestSpeaker,
         startMs: Math.round(startMs),
         endMs: Math.round(endMs),
+        speechEndMs: Math.round(speechEndMs),
         sampleRate: SAMPLE_RATE,
         pcmBase64: uint8ToBase64(pcmBytes),
       });
@@ -960,51 +1183,109 @@ _WEBRTC_TEMPLATE = r"""
       const now = Date.now();
       const isVoiced = rms >= SPEECH_CONT_RMS;
       const resolved = resolveTrackSpeaker(rec, isVoiced);
+      const pooled = isPooledGoloomTrack(rec, resolved.csrc);
 
       if (!rec.active) {
         if (rms >= SPEECH_START_RMS) {
+          const preMs = (rec.prerollBytes / 2 / SAMPLE_RATE) * 1000;
           rec.active = true;
-          rec.startMs = now - (rec.preroll.length * FRAME_MS);
+          rec.startMs = now - preMs;
+          rec.lastVoicedMs = now;
           rec.chunks = [...rec.preroll, pcm];
           rec.preroll = [];
+          rec.prerollBytes = 0;
           rec.voicedMs = FRAME_MS;
           rec.silenceMs = 0;
-          rec.totalMs = rec.chunks.length * FRAME_MS;
+          rec.totalMs = preMs + FRAME_MS;
           rec.activeSsrcInUtterance = resolved.ssrc;
           rec.activeCsrcInUtterance = resolved.csrc || null;
+          rec.activeSpeakerInUtterance = resolved.confident ? resolved.name : '';
+          rec.pendingSwitchSpeaker = '';
+          rec.pendingSwitchFrames = 0;
           rec.speakerVotes.set(resolved.name, rms);
         } else {
-          rec.preroll.push(pcm);
-          if (rec.preroll.length > PREROLL_FRAMES) rec.preroll.shift();
+          pushPreroll(rec, pcm);
         }
       } else {
-        // Split immediately if CSRC or SSRC switched on a pooled SFU track
-        const csrcSwitched = !!(resolved.csrc && rec.activeCsrcInUtterance && resolved.csrc !== rec.activeCsrcInUtterance);
-        const ssrcSwitched = !!(!resolved.csrc && !rec.activeCsrcInUtterance && resolved.ssrc && rec.activeSsrcInUtterance && resolved.ssrc !== rec.activeSsrcInUtterance);
-        if ((csrcSwitched || ssrcSwitched) && rms >= SPEECH_CONT_RMS) {
-          emitUtterance(now - FRAME_MS);
-          rec.active = true;
-          rec.startMs = now - FRAME_MS;
-          rec.chunks = [pcm];
-          rec.voicedMs = FRAME_MS;
-          rec.silenceMs = 0;
-          rec.totalMs = FRAME_MS;
-          rec.activeSsrcInUtterance = resolved.ssrc;
-          rec.activeCsrcInUtterance = resolved.csrc || null;
-          rec.speakerVotes.set(resolved.name, rms);
-          return;
-        }
-        if (resolved.csrc && !rec.activeCsrcInUtterance && rms >= SPEECH_CONT_RMS) {
-          rec.activeCsrcInUtterance = resolved.csrc;
-        }
-        rec.chunks.push(pcm);
-        rec.totalMs += FRAME_MS;
         if (rms >= SPEECH_CONT_RMS) {
+          const csrcSwitched = !!(
+            resolved.csrc
+            && rec.activeCsrcInUtterance
+            && resolved.csrc !== rec.activeCsrcInUtterance
+            && !state.sharedCsrcs.has(resolved.csrc)
+          );
+          const ssrcSwitched = !!(
+            !pooled
+            && !resolved.csrc
+            && !rec.activeCsrcInUtterance
+            && resolved.ssrc
+            && rec.activeSsrcInUtterance
+            && resolved.ssrc !== rec.activeSsrcInUtterance
+          );
+          let speakerSwitched = false;
+          if (
+            pooled
+            && resolved.confident
+            && rec.activeSpeakerInUtterance
+            && !isFallbackName(rec.activeSpeakerInUtterance)
+            && resolved.name !== rec.activeSpeakerInUtterance
+          ) {
+            if (rec.pendingSwitchSpeaker === resolved.name) {
+              rec.pendingSwitchFrames += 1;
+            } else {
+              rec.pendingSwitchSpeaker = resolved.name;
+              rec.pendingSwitchFrames = 1;
+            }
+            if (rec.pendingSwitchFrames >= 2 || rec.silenceMs >= 120) {
+              speakerSwitched = true;
+            }
+          } else {
+            rec.pendingSwitchSpeaker = '';
+            rec.pendingSwitchFrames = 0;
+          }
+
+          if (csrcSwitched || ssrcSwitched || speakerSwitched) {
+            const prevEnd = rec.lastVoicedMs || (now - FRAME_MS);
+            const carryPreroll = rec.preroll.slice();
+            const carryBytes = rec.prerollBytes;
+            emitUtterance(prevEnd);
+            const carryMs = (carryBytes / 2 / SAMPLE_RATE) * 1000;
+            rec.active = true;
+            rec.startMs = now - carryMs - FRAME_MS;
+            rec.lastVoicedMs = now;
+            rec.chunks = [...carryPreroll, pcm];
+            rec.preroll = [];
+            rec.prerollBytes = 0;
+            rec.voicedMs = FRAME_MS;
+            rec.silenceMs = 0;
+            rec.totalMs = carryMs + FRAME_MS;
+            rec.activeSsrcInUtterance = resolved.ssrc;
+            rec.activeCsrcInUtterance = resolved.csrc || null;
+            rec.activeSpeakerInUtterance = resolved.confident ? resolved.name : '';
+            rec.pendingSwitchSpeaker = '';
+            rec.pendingSwitchFrames = 0;
+            rec.speakerVotes.set(resolved.name, rms);
+            return;
+          }
+          if (resolved.csrc && !rec.activeCsrcInUtterance) {
+            rec.activeCsrcInUtterance = resolved.csrc;
+          }
+          if (resolved.confident && (!rec.activeSpeakerInUtterance || isFallbackName(rec.activeSpeakerInUtterance))) {
+            rec.activeSpeakerInUtterance = resolved.name;
+          }
+          rec.preroll = [];
+          rec.prerollBytes = 0;
+          rec.chunks.push(pcm);
+          rec.totalMs += FRAME_MS;
           rec.voicedMs += FRAME_MS;
           rec.silenceMs = 0;
+          rec.lastVoicedMs = now;
           rec.speakerVotes.set(resolved.name, (rec.speakerVotes.get(resolved.name) || 0) + rms);
         } else {
+          rec.chunks.push(pcm);
+          rec.totalMs += FRAME_MS;
           rec.silenceMs += FRAME_MS;
+          pushPreroll(rec, pcm);
         }
         if (rec.silenceMs >= SILENCE_SPLIT_MS || rec.totalMs >= MAX_UTTERANCE_MS) {
           emitUtterance(now);
@@ -1087,10 +1368,14 @@ _WEBRTC_TEMPLATE = r"""
   window.__hermesTelemostRegisterSpeaker = (key, name) => {
     const clean = cleanName(name);
     if (!clean || !key) return false;
-    state.trackNames.set(String(key), clean);
-    state.streamNames.set(String(key), clean);
-    state.ssrcNames.set(String(key), clean);
-    bindCsrc(String(key), clean);
+    const k = String(key);
+    state.explicitSpeakerMap.set(k, clean);
+    if (state.goloomPeers.size === 0) {
+      state.trackNames.set(k, clean);
+      state.streamNames.set(k, clean);
+      state.ssrcNames.set(k, clean);
+    }
+    bindCsrc(k, clean);
     return true;
   };
 
@@ -1238,6 +1523,21 @@ _WEBRTC_TEMPLATE = r"""
     return false;
   };
 
+  window.__hermesTelemostStopPlayback = () => {
+    const bus = state.micBus;
+    if (!bus) return 0;
+    let stopped = 0;
+    const active = (bus.activeSources || []).slice();
+    bus.activeSources = [];
+    for (const src of active) {
+      try { src.stop(0); stopped += 1; } catch (_e) {}
+      try { src.disconnect(); } catch (_e) {}
+    }
+    bus.playUntilTime = 0;
+    bus.speakingUntilMs = 0;
+    return stopped;
+  };
+
   window.__hermesTelemostFlushAll = () => {
     state.capturedTracks.forEach((rec) => {
       try { rec.flush(); } catch (_e) {}
@@ -1264,8 +1564,10 @@ _WEBRTC_TEMPLATE = r"""
     state.trackNames.forEach(addPart);
     state.domParticipants.forEach(addPart);
     let liveTracks = 0;
+    let remoteSpeaking = false;
     state.capturedTracks.forEach((rec) => {
       if (rec.track && rec.track.readyState === 'live') liveTracks += 1;
+      if (rec.active && rec.voicedMs >= MIN_VOICED_MS && rec.silenceMs <= 160) remoteSpeaking = true;
       if (rec.lastSpeaker && (!isFallbackName(rec.lastSpeaker) || participants.size === 0)) {
         const c = cleanName(rec.lastSpeaker);
         if (c) participants.add(c);
@@ -1274,6 +1576,7 @@ _WEBRTC_TEMPLATE = r"""
     return {
       utterances,
       activeTracks: liveTracks,
+      remoteSpeaking,
       participants: Array.from(participants),
     };
   };

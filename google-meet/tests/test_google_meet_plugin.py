@@ -451,7 +451,9 @@ def test_register_on_a_core_without_the_bundled_copy(monkeypatch):
     monkeypatch.setattr(plugin.platform, "system", lambda: "Linux")
     ctx = _RegisterCtx()
     plugin.register(ctx)
-    assert set(ctx.tools) == {"meet_join", "meet_leave", "meet_status", "meet_transcript", "meet_say"}
+    assert set(ctx.tools) == {
+        "meet_join", "meet_leave", "meet_status", "meet_transcript", "meet_screens", "meet_say", "meet_dialogue"
+    }
     assert ctx.cli_commands == ["meet"] and ctx.hooks == ["on_session_finalize"]
 
 

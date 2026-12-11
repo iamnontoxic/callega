@@ -1,14 +1,15 @@
 name: yandex-telemost
 label: Yandex Telemost
-version: 0.4.1
+version: 0.5.0
 manifest_version: 2
 author: Hermes Team
 kind: standalone
 homepage: https://telemost.yandex.ru
 description: >
   Join a Yandex Telemost meeting (telemost.yandex.ru/j/...), capture and record each participant's
-  WebRTC voice stream separately, transcribe utterances per speaker via GigaAM-v4 / Hermes STT,
-  and produce a clean structured dialogue transcript (transcript.txt + transcript.md + per-speaker WAVs).
+  WebRTC voice stream separately via Goloom CSRC attribution, transcribe per speaker via GigaAM-v4,
+  capture deduplicated screen-share keyframes (0 FPS idle, Luma-Diff + dHash WebP), speak aloud via
+  local TeraTTS v2 over a driverless WebAudio virtual mic, and hold continuous live voice dialogue.
 requires_hermes: ">=0.23.3"
 platforms:
   - linux
@@ -19,7 +20,9 @@ provides_tools:
   - telemost_leave
   - telemost_status
   - telemost_transcript
+  - telemost_screens
   - telemost_say
+  - telemost_dialogue
 provides_hooks:
   - on_session_finalize
 config_schema:
@@ -48,3 +51,13 @@ config_schema:
     default: "ru_m5"
     label: Default TTS Voice
     description: "Default TTS voice speaker identifier (TeraTTS v2: ru_m5, ru_f1, ru_f2, ru_m1, eng_f3..eng_m4; Silero: aidar, eugene, xenia, baya, kseniya)."
+  auto_reply:
+    type: bool
+    default: false
+    label: Continuous Voice Dialogue Mode
+    description: "Automatically answer participants aloud in real time using LLM + TeraTTS v2."
+  dialogue_model:
+    type: str
+    default: ""
+    label: Dialogue LLM Model Override
+    description: "Optional fast model slug for live voice dialogue (empty = auto fast route)."

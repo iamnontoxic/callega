@@ -8,15 +8,19 @@ import platform
 from . import process_manager as pm
 from .cli import register_cli as _register_telemost_cli, telemost_command as _telemost_command
 from .tools import (
+    TELEMOST_DIALOGUE_SCHEMA,
     TELEMOST_JOIN_SCHEMA,
     TELEMOST_LEAVE_SCHEMA,
     TELEMOST_SAY_SCHEMA,
+    TELEMOST_SCREENS_SCHEMA,
     TELEMOST_STATUS_SCHEMA,
     TELEMOST_TRANSCRIPT_SCHEMA,
     check_telemost_requirements,
+    handle_telemost_dialogue,
     handle_telemost_join,
     handle_telemost_leave,
     handle_telemost_say,
+    handle_telemost_screens,
     handle_telemost_status,
     handle_telemost_transcript,
 )
@@ -27,7 +31,9 @@ _TOOLS = (
     ("telemost_join", TELEMOST_JOIN_SCHEMA, handle_telemost_join, "📞"),
     ("telemost_status", TELEMOST_STATUS_SCHEMA, handle_telemost_status, "🟢"),
     ("telemost_transcript", TELEMOST_TRANSCRIPT_SCHEMA, handle_telemost_transcript, "📝"),
+    ("telemost_screens", TELEMOST_SCREENS_SCHEMA, handle_telemost_screens, "🖥️"),
     ("telemost_say", TELEMOST_SAY_SCHEMA, handle_telemost_say, "🗣️"),
+    ("telemost_dialogue", TELEMOST_DIALOGUE_SCHEMA, handle_telemost_dialogue, "💬"),
     ("telemost_leave", TELEMOST_LEAVE_SCHEMA, handle_telemost_leave, "👋"),
 )
 

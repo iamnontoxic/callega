@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import os
 import signal
@@ -19,7 +20,10 @@ from ._jsonfile import atomic_write_json, read_json
 _NO_ACTIVE = {"ok": False, "reason": "no active Telemost meeting"}
 
 _BOT_BOOTSTRAP = (
-    "import runpy, sys, types; pkg = types.ModuleType('yandex_telemost_plugin'); pkg.__path__ = [sys.argv[1]]; "
+    "import os, runpy, sys, types; "
+    "cr = os.environ.get('HERMES_CORE_ROOT', '').strip(); "
+    "cr and cr not in sys.path and sys.path.insert(0, cr); "
+    "pkg = types.ModuleType('yandex_telemost_plugin'); pkg.__path__ = [sys.argv[1]]; "
     "sys.modules['yandex_telemost_plugin'] = pkg; "
     "runpy.run_module('yandex_telemost_plugin.telemost_bot', run_name='__main__')"
 )
@@ -30,7 +34,10 @@ _PASSTHROUGH_ENV_KEYS = (
     "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "PROGRAMFILES",
     "TEMP", "TMP", "TMPDIR", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy",
     "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
+    "HERMES_PROFILE", "HERMES_CORE_ROOT",
     "HERMES_STT_POSTPROCESS_URL", "HERMES_STT_POSTPROCESS", "HERMES_STT_POSTPROCESS_TIMEOUT",
     "HERMES_CHROMIUM_EXECUTABLE",
     "_HERMES_TELEMOST_ALLOW_LOCAL_TEST_URL",
@@ -89,13 +96,15 @@ def _pid_is_recorded_bot(pid: int, record: dict[str, Any]) -> bool:
         return False
 
 
-def _plugin_settings() -> dict[str, str]:
-    out = {
+def _plugin_settings() -> dict[str, Any]:
+    out: dict[str, Any] = {
         "stt_url": "http://127.0.0.1:8765/v1/audio/transcriptions",
         "stt_model": "gigaam-v4",
         "language": "ru",
         "tts_url": "http://127.0.0.1:8774/tts",
         "tts_voice": "ru_m5",
+        "auto_reply": False,
+        "dialogue_model": "",
     }
     try:
         from hermes_cli.config import load_config_readonly
@@ -104,9 +113,13 @@ def _plugin_settings() -> dict[str, str]:
         for k in ("plugins", "entries", "yandex-telemost", "settings"):
             node = node.get(k) if isinstance(node, dict) else None
         if isinstance(node, dict):
-            for k in ("stt_url", "stt_model", "language", "tts_url", "tts_voice"):
+            for k in ("stt_url", "stt_model", "language", "tts_url", "tts_voice", "dialogue_model"):
                 if isinstance(node.get(k), str) and node[k].strip():
                     out[k] = node[k].strip()
+            if isinstance(node.get("auto_reply"), bool):
+                out["auto_reply"] = node["auto_reply"]
+            elif isinstance(node.get("auto_reply"), str):
+                out["auto_reply"] = node["auto_reply"].strip().lower() in {"1", "true", "yes", "on"}
     except Exception:
         pass
     return out
@@ -122,6 +135,9 @@ def start(
     duration: Optional[str] = None,
     language: Optional[str] = None,
     save_participant_wavs: bool = True,
+    auto_reply: Optional[bool] = None,
+    dialogue_prompt: Optional[str] = None,
+    dialogue_model: Optional[str] = None,
     session_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Spawn the detached Telemost bot subprocess for *url*."""
@@ -139,7 +155,10 @@ def start(
     meeting_id = meeting_id_from_url(url)
     out = Path(out_dir) if out_dir else (_root() / meeting_id)
     out.mkdir(parents=True, exist_ok=True)
-    for stale in ("transcript.txt", "transcript.md", "segments.jsonl", "status.json", "stop.signal", "flush.signal"):
+    for stale in (
+        "transcript.txt", "transcript.md", "segments.jsonl", "status.json",
+        "stop.signal", "flush.signal", "screen_capture.signal", "dialogue_config.json",
+    ):
         with contextlib.suppress(OSError):
             (out / stale).unlink()
     say_q_dir = out / "say_queue"
@@ -149,9 +168,18 @@ def start(
                 stale_q.unlink()
 
     settings = _plugin_settings()
+    eff_auto_reply = bool(settings["auto_reply"]) if auto_reply is None else bool(auto_reply)
+    eff_dlg_model = (dialogue_model if dialogue_model is not None else str(settings.get("dialogue_model") or "")).strip()
     env: dict[str, str] = {
         k: os.environ[k] for k in _PASSTHROUGH_ENV_KEYS if os.environ.get(k)
     }
+    with contextlib.suppress(Exception):
+        hermes_root = str(Path(inspect.getfile(get_hermes_home)).resolve().parent)
+        existing_pp = env.get("PYTHONPATH", "").strip()
+        if hermes_root and hermes_root not in existing_pp.split(os.pathsep):
+            env["PYTHONPATH"] = f"{hermes_root}{os.pathsep}{existing_pp}" if existing_pp else hermes_root
+        if hermes_root:
+            env["HERMES_CORE_ROOT"] = hermes_root
     env["HERMES_HOME"] = str(get_hermes_home())
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
@@ -159,12 +187,17 @@ def start(
     env["HERMES_TELEMOST_URL"] = url
     env["HERMES_TELEMOST_OUT_DIR"] = str(out)
     env["HERMES_TELEMOST_GUEST_NAME"] = guest_name
-    env["HERMES_TELEMOST_STT_URL"] = settings["stt_url"]
-    env["HERMES_TELEMOST_STT_MODEL"] = settings["stt_model"]
-    env["HERMES_TELEMOST_LANGUAGE"] = (language if language is not None else settings["language"])
-    env["HERMES_TELEMOST_TTS_URL"] = settings["tts_url"]
-    env["HERMES_TELEMOST_TTS_VOICE"] = settings["tts_voice"]
+    env["HERMES_TELEMOST_STT_URL"] = str(settings["stt_url"])
+    env["HERMES_TELEMOST_STT_MODEL"] = str(settings["stt_model"])
+    env["HERMES_TELEMOST_LANGUAGE"] = (language if language is not None else str(settings["language"]))
+    env["HERMES_TELEMOST_TTS_URL"] = str(settings["tts_url"])
+    env["HERMES_TELEMOST_TTS_VOICE"] = str(settings["tts_voice"])
     env["HERMES_TELEMOST_SAVE_WAVS"] = "1" if save_participant_wavs else "0"
+    env["HERMES_TELEMOST_AUTO_REPLY"] = "1" if eff_auto_reply else "0"
+    if eff_dlg_model:
+        env["HERMES_TELEMOST_DIALOGUE_MODEL"] = eff_dlg_model
+    if dialogue_prompt:
+        env["HERMES_TELEMOST_DIALOGUE_PROMPT"] = dialogue_prompt
     if headed:
         env["HERMES_TELEMOST_HEADED"] = "1"
     if auth_state:
@@ -464,4 +497,103 @@ def say(
         "ok": False,
         "error": "Timed out waiting for Telemost bot to start speech playback",
         "meetingId": active.get("meeting_id"),
+    }
+
+
+def set_dialogue(
+    *,
+    enabled: bool,
+    system_prompt: Optional[str] = None,
+    voice: Optional[str] = None,
+    model: Optional[str] = None,
+) -> dict[str, Any]:
+    """Hot-toggle or reconfigure continuous real-time voice dialogue on the active Telemost call."""
+    active = _read_active()
+    if not active:
+        return dict(_NO_ACTIVE)
+    pid = int(active.get("pid", 0))
+    if not _pid_is_recorded_bot(pid, active):
+        return {"ok": False, "error": "Telemost bot process is not running"}
+    out_dir_raw = active.get("out_dir")
+    if not out_dir_raw:
+        return {"ok": False, "error": "active meeting record missing out_dir"}
+    out_dir = Path(out_dir_raw)
+    cfg_path = out_dir / "dialogue_config.json"
+    cur_cfg = read_json(cfg_path)
+    payload: dict[str, Any] = dict(cur_cfg) if isinstance(cur_cfg, dict) else {}
+    payload["enabled"] = bool(enabled)
+    if enabled:
+        payload["standby"] = False
+    if system_prompt is not None:
+        payload["system_prompt"] = system_prompt
+    if voice:
+        payload["voice"] = voice.strip()
+    if model is not None:
+        payload["model"] = model.strip()
+    payload["updatedAt"] = time.time()
+    atomic_write_json(cfg_path, payload)
+
+    deadline = time.time() + 1.6
+    last_st: dict[str, Any] = {}
+    while time.time() < deadline:
+        st = read_json(out_dir / "status.json")
+        if isinstance(st, dict):
+            last_st = st
+            if st.get("autoReply") is bool(enabled):
+                break
+        time.sleep(0.05)
+    return {
+        "ok": True,
+        "meetingId": active.get("meeting_id"),
+        "autoReply": bool(last_st.get("autoReply", enabled)),
+        "dialogueStandby": bool(last_st.get("dialogueStandby", False)),
+        "dialogueBackend": last_st.get("dialogueBackend"),
+        "dialogueTurns": int(last_st.get("dialogueTurns") or 0),
+        "dialogueModel": last_st.get("dialogueModel") or payload.get("model") or "auto",
+        "voice": payload.get("voice") or _plugin_settings().get("tts_voice"),
+    }
+
+
+def screens(
+    *,
+    last: Optional[int] = None,
+    unique_only: bool = True,
+    capture_now: bool = False,
+) -> dict[str, Any]:
+    """Return captured screen-share keyframes (Tier-2 inspection paths) for the active Telemost call."""
+    from .screen_capture import read_screen_frames
+
+    active = _read_active()
+    if not active:
+        return dict(_NO_ACTIVE)
+    out_dir_raw = active.get("out_dir")
+    if not out_dir_raw:
+        return {"ok": False, "error": "active meeting record missing out_dir"}
+    out_dir = Path(out_dir_raw)
+    pid = int(active.get("pid", 0))
+    alive = _pid_is_recorded_bot(pid, active)
+    if capture_now and alive:
+        st_before = read_json(out_dir / "status.json")
+        prev_ack = float((st_before or {}).get("screenCaptureAckAt") or 0.0) if isinstance(st_before, dict) else 0.0
+        with contextlib.suppress(OSError):
+            (out_dir / "screen_capture.signal").write_text(str(time.time()), encoding="utf-8")
+        deadline = time.time() + 2.2
+        while time.time() < deadline:
+            cur = read_json(out_dir / "status.json")
+            if isinstance(cur, dict) and float(cur.get("screenCaptureAckAt") or 0.0) > prev_ack:
+                break
+            time.sleep(0.06)
+    st_now = read_json(out_dir / "status.json")
+    st_d = st_now if isinstance(st_now, dict) else {}
+    frames = read_screen_frames(out_dir, last=last, unique_only=unique_only)
+    return {
+        "ok": True,
+        "meetingId": active.get("meeting_id"),
+        "alive": alive,
+        "screenShareActive": bool(st_d.get("screenShareActive", False)),
+        "screenPresenter": st_d.get("screenPresenter"),
+        "screensDir": str(out_dir / "screens"),
+        "count": len(frames),
+        "latestFrame": frames[-1] if frames else st_d.get("lastScreenFrame"),
+        "frames": frames,
     }

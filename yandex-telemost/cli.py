@@ -23,7 +23,9 @@ _SUBCOMMANDS = (
     ("join", "Join a Yandex Telemost URL and transcribe voices per participant"),
     ("status", "Show current Telemost bot state and detected participants"),
     ("transcript", "Print dialogue transcript (dialogue / markdown / segments)"),
+    ("screens", "List or snapshot captured screen-share keyframes"),
     ("say", "Speak text aloud into the active Telemost meeting via TTS"),
+    ("dialogue", "Enable/disable continuous real-time voice dialogue mode on active call"),
     ("stop", "Flush utterances and leave the active Telemost meeting"),
 )
 
@@ -38,12 +40,21 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     p["join"].add_argument("--headed", action="store_true", help="Show Chromium window")
     p["join"].add_argument("--no-save-wavs", action="store_true", help="Do not keep per-speaker WAV archives")
     p["join"].add_argument("--use-saved-auth", action="store_true", help="Join with saved Yandex session instead of guest")
+    p["join"].add_argument("--dialogue", "--auto-reply", dest="auto_reply", action="store_true", help="Start in continuous real-time voice dialogue mode")
+    p["join"].add_argument("--dialogue-prompt", default=None, help="Custom instructions/persona for voice dialogue")
     p["transcript"].add_argument("--last", type=int, default=None)
     p["transcript"].add_argument("--format", choices=("dialogue", "markdown", "segments"), default="dialogue")
     p["transcript"].add_argument("--speaker", default=None)
+    p["screens"].add_argument("--last", type=int, default=None)
+    p["screens"].add_argument("--all", dest="include_reused", action="store_true", help="Include slide revisit events")
+    p["screens"].add_argument("--capture-now", action="store_true", help="Force immediate snapshot of active presentation")
     p["say"].add_argument("text", help="Text to speak aloud in the meeting")
     p["say"].add_argument("--voice", default=None, help="TTS voice (TeraTTS: ru_m5 [default], ru_f1, ru_f2, ru_m1; Silero: aidar, eugene, xenia)")
     p["say"].add_argument("--wait-finish", action="store_true", help="Wait until speech finishes playing")
+    p["dialogue"].add_argument("mode", choices=("on", "off"), help="Turn continuous voice dialogue on or off")
+    p["dialogue"].add_argument("--prompt", default=None, help="Optional custom persona/context instructions")
+    p["dialogue"].add_argument("--voice", default=None, help="Optional TTS voice override (e.g. ru_m5, ru_f1)")
+    p["dialogue"].add_argument("--model", default=None, help="Optional LLM model override")
     subparser.set_defaults(func=telemost_command)
 
 
@@ -61,6 +72,22 @@ def _probe_local_stt() -> str:
         except Exception:
             pass
     return "local HTTP STT offline — will use Hermes built-in STT fallback"
+
+
+def _probe_local_tts() -> str:
+    settings = pm._plugin_settings()
+    tts_url = str(settings.get("tts_url") or "http://127.0.0.1:8774/tts").strip()
+    voice = str(settings.get("tts_voice") or "ru_m5").strip()
+    probe_url = tts_url[:-4] + "/health" if tts_url.endswith("/tts") else ""
+    if probe_url:
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(probe_url, timeout=1.5) as resp:
+                if resp.status == 200:
+                    return f"ok — local TeraTTS v2 active ({tts_url}, default voice={voice})"
+        except Exception:
+            pass
+    return f"local TeraTTS offline ({tts_url}) — will try Silero / Hermes TTS fallback"
 
 
 def _describe_auth(path: Path) -> str:
@@ -84,6 +111,7 @@ def _cmd_setup() -> int:
     chrom_ok = bool(exe and Path(exe).is_file())
     print(f"  chromium       : {'ok (' + str(exe) + ')' if chrom_ok else 'not found — run: hermes telemost install'}")
     print(f"  stt backend    : {_probe_local_stt()}")
+    print(f"  tts backend    : {_probe_local_tts()}")
     print(f"  yandex auth    : {_describe_auth(pm.auth_state_path())}")
     print()
     ready = sys_ok and pw_ok and chrom_ok
@@ -160,6 +188,8 @@ def _cmd_join(args: argparse.Namespace) -> int:
         language=args.language,
         save_participant_wavs=not bool(args.no_save_wavs),
         auth_state=str(auth) if (use_auth and auth.is_file()) else None,
+        auto_reply=True if bool(getattr(args, "auto_reply", False)) else None,
+        dialogue_prompt=getattr(args, "dialogue_prompt", None),
     )
     return _print_json(res)
 
@@ -187,6 +217,16 @@ def _cmd_say(args: argparse.Namespace) -> int:
     return _print_json(res)
 
 
+def _cmd_dialogue(args: argparse.Namespace) -> int:
+    res = pm.set_dialogue(
+        enabled=(args.mode == "on"),
+        system_prompt=getattr(args, "prompt", None),
+        voice=getattr(args, "voice", None),
+        model=getattr(args, "model", None),
+    )
+    return _print_json(res)
+
+
 def telemost_command(args: argparse.Namespace) -> int:
     sub = getattr(args, "telemost_command", None)
     dispatch = {
@@ -196,12 +236,18 @@ def telemost_command(args: argparse.Namespace) -> int:
         "join": _cmd_join,
         "status": lambda _a: _print_json(pm.status()),
         "transcript": _cmd_transcript,
+        "screens": lambda a: _print_json(pm.screens(
+            last=a.last,
+            unique_only=not bool(getattr(a, "include_reused", False)),
+            capture_now=bool(getattr(a, "capture_now", False)),
+        )),
         "say": _cmd_say,
+        "dialogue": _cmd_dialogue,
         "stop": lambda _a: _print_json(pm.stop(reason="hermes telemost stop")),
     }
     handler = dispatch.get(sub or "")
     if handler is None:
-        print("usage: hermes telemost {setup,install,auth,join,status,transcript,say,stop}")
+        print("usage: hermes telemost {setup,install,auth,join,status,transcript,say,dialogue,stop}")
         return 2
     return handler(args)
 

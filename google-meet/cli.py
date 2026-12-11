@@ -17,6 +17,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
@@ -24,7 +25,7 @@ from hermes_cli.browser_runtime import chromium_executable
 from utils import atomic_json_write
 
 from . import process_manager as pm
-from .meet_bot import _is_safe_meet_url
+from .meet_bot import _is_safe_meet_url, _resolve_browser_executable
 from .node.cli import node_command, register_cli as _register_node_cli
 from .tools import resolve_node
 
@@ -50,16 +51,61 @@ def _describe_saved_auth(auth_path: Path) -> str:
     )
 
 
+def _probe_local_stt() -> str:
+    settings = pm._plugin_settings()
+    stt_url = str(settings.get("stt_url") or "http://127.0.0.1:8765/v1/audio/transcriptions").strip()
+    models_url = stt_url.rsplit("/audio/transcriptions", 1)[0] + "/models" if "/audio/" in stt_url else ""
+    if models_url:
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(models_url, timeout=1.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                ids = [m.get("id") for m in (data.get("data") or []) if isinstance(m, dict)]
+                return f"ok — local HTTP STT active ({', '.join(str(i) for i in ids) or stt_url})"
+        except Exception:
+            pass
+    return "local HTTP STT offline — will use CLI / Meet DOM captions fallback"
+
+
+def _probe_local_tts() -> str:
+    settings = pm._plugin_settings()
+    tts_url = str(settings.get("tts_url") or "http://127.0.0.1:8774/tts").strip()
+    voice = str(settings.get("tts_voice") or "ru_m5").strip()
+    probe_url = tts_url[:-4] + "/health" if tts_url.endswith("/tts") else ""
+    if probe_url:
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(probe_url, timeout=1.5) as resp:
+                if resp.status == 200:
+                    return f"ok — local TeraTTS v2 active ({tts_url}, default voice={voice})"
+        except Exception:
+            pass
+        try:
+            warmup_url = tts_url[:-4] + "/warmup"
+            req = urllib.request.Request(warmup_url, data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=2.0) as resp:
+                if resp.status == 200:
+                    return f"ok — local TeraTTS v2 active ({tts_url}, default voice={voice})"
+        except Exception:
+            pass
+    return f"local TeraTTS offline ({tts_url}) — will try Silero / Hermes TTS fallback"
+
+
 # ``hermes meet <sub>`` in help order.
 _SUBCOMMAND_HELP = (
-    ("setup", "Preflight: playwright, chromium, auth"),
+    ("setup", "Preflight: playwright, chrome/chromium, STT/TTS, auth"),
+    ("preflight", "Alias for setup: check playwright, chrome/chromium, STT/TTS, auth"),
     ("install", "Install prerequisites (Python dependencies, Chromium, platform audio tools)"),
     ("auth", "Sign in to Google and save session state"),
     ("join", "Join a Meet URL"),
     ("status", "Print current Meet bot state"),
-    ("transcript", "Print the scraped transcript"),
-    ("say", "Speak text in an active realtime meeting"),
+    ("transcript", "Print the scraped/transcribed dialogue"),
+    ("screens", "List or snapshot captured screen-share keyframes"),
+    ("say", "Speak text aloud in an active meeting via TeraTTS v2"),
+    ("dialogue", "Enable/disable continuous real-time voice dialogue mode on active call"),
     ("stop", "Leave the current meeting"),
+    ("leave", "Alias for stop: leave the current meeting"),
     ("node", "Manage remote meet node hosts (run/list/approve/remove/status/ping)"))
 
 
@@ -68,41 +114,77 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     subs = subparser.add_subparsers(dest="meet_command")
     p = {name: subs.add_parser(name, help=help_) for name, help_ in _SUBCOMMAND_HELP}
     p["install"].add_argument("--realtime", action="store_true",
-                              help="Also install realtime audio tools (pulseaudio-utils on Linux, BlackHole+ffmpeg on macOS). Installs system packages (apt-get as root, or brew) after a prompt.")
+                              help="Also install legacy OS virtual-cable tools (not needed for default WebAudio TeraTTS mode).")
     p["install"].add_argument("--yes", "-y", action="store_true",
-                              help="Answer yes to all prompts (use with care: system packages get installed without asking).")
+                              help="Answer yes to all prompts.")
     p["join"].add_argument("url", help="https://meet.google.com/...")
     p["join"].add_argument("--guest-name", default="Hermes Agent")
     p["join"].add_argument("--duration", default=None, help="e.g. 30m, 2h, 90s")
     p["join"].add_argument("--headed", action="store_true", help="show browser")
     p["join"].add_argument("--mode", choices=("transcribe", "realtime"), default="transcribe",
-                           help="transcribe (default, listen-only) or realtime (speak via OpenAI Realtime)")
+                           help="transcribe (default) or realtime (enable live voice dialogue)")
+    p["join"].add_argument("--dialogue", "--auto-reply", dest="auto_reply", action="store_true",
+                           help="Start in continuous real-time voice dialogue mode")
+    p["join"].add_argument("--dialogue-prompt", default=None,
+                           help="Custom persona/instructions for voice dialogue")
+    p["join"].add_argument("--guest", action="store_true",
+                           help="Force guest join even if saved Google auth exists")
     p["join"].add_argument("--node", default=None,
                            help="remote node name, or 'auto' to use the sole registered node")
     p["transcript"].add_argument("--last", type=int, default=None)
+    p["transcript"].add_argument("--format", choices=("dialogue", "markdown", "segments"), default="dialogue")
+    p["transcript"].add_argument("--speaker", default=None)
+    p["screens"].add_argument("--last", type=int, default=None)
+    p["screens"].add_argument("--all", dest="include_reused", action="store_true", help="Include slide revisit events")
+    p["screens"].add_argument("--capture-now", action="store_true", help="Force immediate snapshot of active presentation")
     p["say"].add_argument("text", help="what to say")
+    p["say"].add_argument("--voice", default=None,
+                          help="TTS voice (TeraTTS: ru_m5 [default], ru_f1, ru_f2, ru_m1; Silero: aidar, eugene, xenia)")
+    p["say"].add_argument("--wait-finish", action="store_true", help="Wait until speech finishes playing")
     p["say"].add_argument("--node", default=None)
+    p["dialogue"].add_argument("mode", choices=("on", "off"), help="Turn continuous voice dialogue on or off")
+    p["dialogue"].add_argument("--prompt", default=None, help="Optional custom persona/context instructions")
+    p["dialogue"].add_argument("--voice", default=None, help="Optional TTS voice override (e.g. ru_m5, ru_f1)")
+    p["dialogue"].add_argument("--model", default=None, help="Optional fast LLM model override")
     _register_node_cli(p["node"])
     subparser.set_defaults(func=meet_command)
 
 
 _DISPATCH = {
     "setup": lambda a: _cmd_setup(),
+    "preflight": lambda a: _cmd_setup(),
     "install": lambda a: _cmd_install(realtime=bool(a.realtime), assume_yes=bool(a.yes)),
     "auth": lambda a: _cmd_auth(),
-    "join": lambda a: _cmd_join(url=a.url, guest_name=a.guest_name, duration=a.duration, headed=a.headed,
-                                mode=a.mode, node=a.node),
+    "join": lambda a: _cmd_join(
+        url=a.url, guest_name=a.guest_name, duration=a.duration, headed=a.headed,
+        mode=a.mode, node=a.node,
+        auto_reply=True if bool(getattr(a, "auto_reply", False)) else None,
+        dialogue_prompt=getattr(a, "dialogue_prompt", None),
+        force_guest=bool(getattr(a, "guest", False)),
+    ),
     "status": lambda a: _print_result(pm.status()),
-    "transcript": lambda a: _cmd_transcript(last=a.last),
-    "say": lambda a: _cmd_say(text=a.text, node=a.node),
+    "transcript": lambda a: _cmd_transcript(
+        last=a.last, fmt=getattr(a, "format", "dialogue"), speaker=getattr(a, "speaker", None),
+    ),
+    "screens": lambda a: _print_result(pm.screens(
+        last=a.last,
+        unique_only=not bool(getattr(a, "include_reused", False)),
+        capture_now=bool(getattr(a, "capture_now", False)),
+    )),
+    "say": lambda a: _cmd_say(
+        text=a.text, node=a.node, voice=getattr(a, "voice", None),
+        wait_finish=bool(getattr(a, "wait_finish", False)),
+    ),
+    "dialogue": lambda a: _cmd_dialogue(a),
     "stop": lambda a: _print_result(pm.stop(reason="hermes meet stop")),
-    "node": node_command}  # node subparsers are required=True, so a sub-command is always present
+    "leave": lambda a: _print_result(pm.stop(reason="hermes meet leave")),
+    "node": node_command}
 
 
 def meet_command(args: argparse.Namespace) -> int:
     sub = args.meet_command
     if not sub:
-        print("usage: hermes meet {setup,auth,join,status,transcript,say,stop,node}")
+        print("usage: hermes meet {setup,install,auth,join,status,transcript,say,dialogue,stop,node}")
         return 2
     handler = _DISPATCH.get(sub)
     if handler is None:
@@ -121,14 +203,18 @@ def _cmd_setup() -> int:
     chromium_ok, chromium_msg = False, "unknown"
     if pw_ok:
         try:
-            from playwright.sync_api import sync_playwright
-            with sync_playwright() as p:
-                exe = chromium_executable() or p.chromium.executable_path
+            exe = _resolve_browser_executable()
+            if not exe:
+                from playwright.sync_api import sync_playwright
+                with sync_playwright() as p:
+                    exe = chromium_executable() or p.chromium.executable_path
             chromium_ok = bool(exe and Path(exe).exists())
             chromium_msg = f"ok ({exe})" if chromium_ok else "not installed — run: hermes meet install"
         except Exception as e:
             chromium_msg = f"probe failed: {e}"
     print(f"  chromium       : {chromium_msg}")
+    print(f"  stt backend    : {_probe_local_stt()}")
+    print(f"  tts backend    : {_probe_local_tts()}")
     auth_path = _auth_state_path()
     print("  google auth    : " + _describe_saved_auth(auth_path))
     print()
@@ -227,8 +313,32 @@ def _cmd_install(*, realtime: bool, assume_yes: bool) -> int:
     return 0
 
 
+def _pick_free_port() -> int:
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_cdp_ready(port: int, timeout: float = 12.0) -> bool:
+    import time
+    deadline = time.time() + timeout
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    url = f"http://127.0.0.1:{port}/json/version"
+    while time.time() < deadline:
+        try:
+            with opener.open(url, timeout=1.0) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.2)
+    return False
+
+
 def _cmd_auth() -> int:
-    """Open a headed Chromium, let the user sign in, save storage_state."""
+    """Open native Chrome (no Playwright automation flag so Google never blocks sign-in),
+    let the user sign into Google, then export storage_state via CDP."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -236,21 +346,63 @@ def _cmd_auth() -> int:
         return 1
     path = _auth_state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    print("opening Chromium — sign in to Google, then return here and press Enter.\n"
+    profile_dir = path.parent / "chrome-profile"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    exe = _resolve_browser_executable() or chromium_executable()
+    print("opening Chrome — sign in to Google, then return here and press Enter.\n"
           f"saving storage state to: {path}")
+    proc = None
     try:
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(
-                channel="chromium", executable_path=chromium_executable(), headless=False,
+        if exe and Path(exe).is_file():
+            port = _pick_free_port()
+            proc = subprocess.Popen(
+                [
+                    str(exe),
+                    f"--remote-debugging-port={port}",
+                    f"--user-data-dir={profile_dir}",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "https://accounts.google.com/",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
             )
+            if _wait_cdp_ready(port, timeout=12.0):
+                with contextlib.suppress(EOFError):
+                    input("press Enter after you've signed in ... ")
+                with sync_playwright() as pw:
+                    browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+                    contexts = browser.contexts
+                    if not contexts:
+                        raise RuntimeError("Chrome CDP returned no browser contexts")
+                    atomic_json_write(path, contexts[0].storage_state(), mode=0o600)
+                    browser.close()
+                with contextlib.suppress(Exception):
+                    proc.terminate()
+                print("saved. you can now run: hermes meet join <url>")
+                return 0
+            with contextlib.suppress(Exception):
+                proc.terminate()
+            proc = None
+
+        with sync_playwright() as pw:
+            launch_kw = {"headless": False, "ignore_default_args": ["--enable-automation"]}
+            if exe:
+                launch_kw["executable_path"] = exe
+            else:
+                launch_kw["channel"] = "chromium"
+            browser = pw.chromium.launch(**launch_kw)
             context = browser.new_context()
             context.new_page().goto("https://accounts.google.com/", wait_until="domcontentloaded")
             with contextlib.suppress(EOFError):
                 input("press Enter after you've signed in ... ")
-            # Session cookies = a full Google sign-in: never let Playwright write it at umask.
             atomic_json_write(path, context.storage_state(), mode=0o600)
             browser.close()
     except Exception as e:
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
         print(f"auth failed: {e}")
         return 1
     print("saved. you can now run: hermes meet join <url>")
@@ -258,7 +410,7 @@ def _cmd_auth() -> int:
 
 
 def _print_result(res: dict) -> int:
-    print(json.dumps(res, indent=2))
+    print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res.get("ok") else 1
 
 
@@ -281,7 +433,9 @@ def _remote(node: str, op: str, call) -> int:
 
 
 def _cmd_join(url: str, *, guest_name: str, duration: Optional[str], headed: bool,
-              mode: str = "transcribe", node: Optional[str] = None) -> int:
+              mode: str = "transcribe", node: Optional[str] = None,
+              auto_reply: Optional[bool] = None, dialogue_prompt: Optional[str] = None,
+              force_guest: bool = False) -> int:
     if not _is_safe_meet_url(url):
         print(f"refusing: not a meet.google.com URL: {url}")
         return 2
@@ -289,25 +443,45 @@ def _cmd_join(url: str, *, guest_name: str, duration: Optional[str], headed: boo
         return _remote(node, "start_bot", lambda c: c.start_bot(
             url=url, guest_name=guest_name, duration=duration, headed=headed, mode=mode))
     auth = _auth_state_path()
-    return _print_result(pm.start(url=url, headed=headed, guest_name=guest_name, duration=duration,
-                                  auth_state=str(auth) if auth.is_file() else None, mode=mode))
+    use_auth = (not force_guest) and auth.is_file()
+    return _print_result(pm.start(
+        url=url, headed=headed, guest_name=guest_name, duration=duration,
+        auth_state=str(auth) if use_auth else None, mode=mode,
+        auto_reply=auto_reply, dialogue_prompt=dialogue_prompt,
+    ))
 
 
-def _cmd_say(text: str, node: Optional[str] = None) -> int:
+def _cmd_say(text: str, node: Optional[str] = None, *, voice: Optional[str] = None,
+             wait_finish: bool = False) -> int:
     if not (text or "").strip():
         print("refusing: empty text")
         return 2
     if node:
         return _remote(node, "say", lambda c: c.say(text))
-    return _print_result(pm.enqueue_say(text))
+    return _print_result(pm.say(text, voice=voice, wait_finish=wait_finish))
 
 
-def _cmd_transcript(last: Optional[int]) -> int:
-    res = pm.transcript(last=last)
+def _cmd_dialogue(args: argparse.Namespace) -> int:
+    res = pm.set_dialogue(
+        enabled=(args.mode == "on"),
+        system_prompt=getattr(args, "prompt", None),
+        voice=getattr(args, "voice", None),
+        model=getattr(args, "model", None),
+    )
+    return _print_result(res)
+
+
+def _cmd_transcript(last: Optional[int], *, fmt: str = "dialogue", speaker: Optional[str] = None) -> int:
+    res = pm.transcript(last=last, fmt=fmt, speaker=speaker)
     if not res.get("ok"):
         return _print_result(res)
-    for ln in res.get("lines", []):
-        print(ln)
+    if fmt == "markdown":
+        print(res.get("markdown", ""))
+    elif fmt == "segments":
+        print(json.dumps(res.get("segments", []), ensure_ascii=False, indent=2))
+    else:
+        for ln in res.get("lines", []):
+            print(ln)
     return 0
 
 

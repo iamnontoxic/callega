@@ -20,7 +20,7 @@ def test_register_enables_tools_and_hooks_on_windows():
 
     registered_tools = [c.kwargs["name"] for c in ctx.register_tool.call_args_list]
     assert registered_tools == [
-        "meet_join", "meet_status", "meet_transcript", "meet_leave", "meet_say"
+        "meet_join", "meet_status", "meet_transcript", "meet_screens", "meet_leave", "meet_say", "meet_dialogue"
     ]
     ctx.register_cli_command.assert_called_once()
     ctx.register_hook.assert_called_once()

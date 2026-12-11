@@ -1,17 +1,17 @@
 name: google-meet
 label: Google Meet
-version: 0.4.1
+version: 0.6.0
 manifest_version: 2
 author: NousResearch
 kind: standalone
 homepage: https://github.com/NousResearch/hermes-official-plugins/tree/main/google-meet
 description: >
-  Join a Google Meet call, transcribe live captions, optionally speak in it, and follow up afterwards.
-  Transcribe-only is the default; mode='realtime' adds speech out (text to OpenAI Realtime, the returned
-  audio played into the call through BlackHole/PulseAudio/VB-Cable; meeting audio is never sent anywhere); a
-  remote node host runs a transcribe-only bot on a different machine than the gateway. Explicit by
-  design: only joins meet.google.com URLs passed in, with no calendar scanning and no auto-dial.
-  Formerly built into Hermes core as google_meet.
+  Join a Google Meet call, capture isolated per-participant WebRTC audio streams into per-speaker WAV
+  archives and GigaAM-v4 STT dialogue transcripts (with Meet DOM captions as speaker hints/fallback),
+  capture deduplicated screen-share keyframes (0 FPS idle, Luma-Diff + dHash WebP), speak aloud via
+  local TeraTTS v2 over a driverless in-browser WebAudio virtual microphone, and hold continuous
+  real-time streaming voice dialogue with instant barge-in. Explicit by design: only joins
+  meet.google.com URLs passed in, with no calendar scanning and no auto-dial.
 requires_hermes: ">=0.23.3"
 platforms:
   - linux
@@ -22,7 +22,9 @@ provides_tools:
   - meet_leave
   - meet_status
   - meet_transcript
+  - meet_screens
   - meet_say
+  - meet_dialogue
 provides_hooks:
   - on_session_finalize
 config_schema:
@@ -31,3 +33,38 @@ config_schema:
     default: ""
     label: Caption language
     description: Exact language name in Meet's English caption settings. Blank uses Meet's default.
+  stt_url:
+    type: str
+    default: "http://127.0.0.1:8765/v1/audio/transcriptions"
+    label: Local OpenAI-compatible STT URL
+    description: Local STT endpoint (e.g. Wavo GigaAM-v4 server). Falls back to CLI / Meet DOM captions if offline.
+  stt_model:
+    type: str
+    default: "gigaam-v4"
+    label: STT Model
+    description: Model identifier passed to the local STT endpoint.
+  language:
+    type: str
+    default: "ru"
+    label: Default language
+    description: Language hint for speech recognition and punctuation restoration (e.g. ru, en).
+  tts_url:
+    type: str
+    default: "http://127.0.0.1:8774/tts"
+    label: Local TeraTTS v2 / HTTP TTS URL
+    description: "Local TeraTTS v2 HTTP endpoint (127.0.0.1:8774/tts, 24 kHz WAV + RUAccent). Falls back to Silero (8771) and Hermes TTS."
+  tts_voice:
+    type: str
+    default: "ru_m5"
+    label: Default TTS Voice
+    description: "Default TTS speaker identifier (TeraTTS v2: ru_m5, ru_f1, ru_f2, ru_m1, eng_f3..eng_m4; Silero: aidar, eugene, xenia, baya, kseniya)."
+  auto_reply:
+    type: bool
+    default: false
+    label: Continuous Voice Dialogue Mode
+    description: "Automatically answer participants aloud in real time using streaming LLM + TeraTTS v2."
+  dialogue_model:
+    type: str
+    default: ""
+    label: Dialogue LLM Model Override
+    description: "Optional fast model slug for live voice dialogue (empty = auto fast route)."

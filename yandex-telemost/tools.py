@@ -51,6 +51,11 @@ TELEMOST_JOIN_SCHEMA = _schema(
             "type": "boolean",
             "description": "Join using Yandex account session saved via `hermes telemost auth` (default false).",
         },
+        "auto_reply": {
+            "type": "boolean",
+            "description": "Enable continuous real-time voice dialogue mode — the bot automatically listens, thinks via LLM, and replies aloud in Russian via TeraTTS v2 (default from plugin config).",
+        },
+        "dialogue_prompt": _str("Optional custom persona/context instructions when auto_reply voice dialogue is active."),
     },
     required=["url"],
 )
@@ -82,6 +87,28 @@ TELEMOST_TRANSCRIPT_SCHEMA = _schema(
     },
 )
 
+TELEMOST_SCREENS_SCHEMA = _schema(
+    "telemost_screens",
+    "List captured screen-share keyframes (deduplicated compact WebP files with timestamps and "
+    "presenter labels) for the active Yandex Telemost call. Use capture_now=true to force an "
+    "immediate keyframe snapshot, then inspect any frame path with vision_analyze.",
+    {
+        "last": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Optional: return only the last N keyframes.",
+        },
+        "unique_only": {
+            "type": "boolean",
+            "description": "If true (default), return unique saved keyframes; if false, include slide revisit events.",
+        },
+        "capture_now": {
+            "type": "boolean",
+            "description": "Force an immediate snapshot of the active presentation track before returning.",
+        },
+    },
+)
+
 TELEMOST_LEAVE_SCHEMA = _schema(
     "telemost_leave",
     "Flush any in-progress speech utterances through STT, leave the active Yandex Telemost meeting "
@@ -106,6 +133,24 @@ TELEMOST_SAY_SCHEMA = _schema(
         },
     },
     required=["text"],
+)
+
+
+TELEMOST_DIALOGUE_SCHEMA = _schema(
+    "telemost_dialogue",
+    "Enable, disable, or update continuous real-time voice dialogue mode on the active Yandex Telemost "
+    "meeting without leaving or rejoining. When enabled, the bot stays in an ongoing spoken conversation "
+    "with participants (GigaAM-v4 STT -> fast LLM -> sentence-pipelined TeraTTS v2 speech with barge-in).",
+    {
+        "enabled": {
+            "type": "boolean",
+            "description": "Set true to enable continuous live voice replies, or false to return to listen/transcribe-only mode.",
+        },
+        "system_prompt": _str("Optional custom instructions, topic context, or persona for the live voice dialogue."),
+        "voice": _str("Optional TTS voice override (e.g. 'ru_m5', 'ru_f1')."),
+        "model": _str("Optional fast LLM model override for voice replies."),
+    },
+    required=["enabled"],
 )
 
 
@@ -137,6 +182,8 @@ def handle_telemost_join(args: dict[str, Any], **_kw: Any) -> str:
         return _err(
             "yandex-telemost prerequisites missing (playwright) — run `hermes telemost install`."
         )
+    auto_reply_arg = args.get("auto_reply")
+    auto_reply_val = bool(auto_reply_arg) if isinstance(auto_reply_arg, bool) else None
     res = pm.start(
         url=url,
         guest_name=str(args.get("guest_name") or "Hermes Agent"),
@@ -145,6 +192,8 @@ def handle_telemost_join(args: dict[str, Any], **_kw: Any) -> str:
         save_participant_wavs=bool(args.get("save_participant_wavs", True)),
         headed=bool(args.get("headed", False)),
         auth_state=auth_state,
+        auto_reply=auto_reply_val,
+        dialogue_prompt=str(args["dialogue_prompt"]) if args.get("dialogue_prompt") else None,
         session_id=_kw.get("session_id") or None,
     )
     return _json({"success": bool(res.get("ok")), **res})
@@ -171,6 +220,20 @@ def handle_telemost_transcript(args: dict[str, Any], **_kw: Any) -> str:
     return _json({"success": bool(res.get("ok")), **res})
 
 
+def handle_telemost_screens(args: dict[str, Any], **_kw: Any) -> str:
+    last_raw = args.get("last")
+    last = None
+    if last_raw is not None:
+        try:
+            last = max(1, int(last_raw))
+        except (TypeError, ValueError):
+            last = None
+    unique_only = bool(args.get("unique_only", True))
+    capture_now = bool(args.get("capture_now", False))
+    res = pm.screens(last=last, unique_only=unique_only, capture_now=capture_now)
+    return _json({"success": bool(res.get("ok")), **res})
+
+
 def handle_telemost_leave(args: dict[str, Any], **_kw: Any) -> str:
     del args
     res = pm.stop(reason="agent called telemost_leave")
@@ -184,4 +247,16 @@ def handle_telemost_say(args: dict[str, Any], **_kw: Any) -> str:
     voice = str(args["voice"]).strip() if args.get("voice") else None
     wait_finish = bool(args.get("wait_finish", False))
     res = pm.say(text=text, voice=voice, wait_finish=wait_finish)
+    return _json({"success": bool(res.get("ok")), **res})
+
+
+def handle_telemost_dialogue(args: dict[str, Any], **_kw: Any) -> str:
+    if not isinstance(args.get("enabled"), bool):
+        return _err("enabled (boolean) is required")
+    res = pm.set_dialogue(
+        enabled=bool(args["enabled"]),
+        system_prompt=str(args["system_prompt"]) if args.get("system_prompt") is not None else None,
+        voice=str(args["voice"]).strip() if args.get("voice") else None,
+        model=str(args["model"]).strip() if args.get("model") is not None else None,
+    )
     return _json({"success": bool(res.get("ok")), **res})
