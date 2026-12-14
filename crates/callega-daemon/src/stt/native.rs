@@ -47,8 +47,33 @@ fn path_string(path: &Path) -> Result<CString, String> {
         .map_err(|_| "NUL in STT path".into())
 }
 
+fn should_disable_windows_vulkan(
+    is_windows: bool,
+    vk_visible_set: bool,
+    opt_in_vulkan: Option<&str>,
+) -> bool {
+    if !is_windows || vk_visible_set {
+        return false;
+    }
+    !matches!(
+        opt_in_vulkan.map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+fn configure_vulkan_env_if_needed() {
+    let vk_visible_set = std::env::var_os("GGML_VK_VISIBLE_DEVICES").is_some();
+    let opt_in = std::env::var("CALLEGA_STT_VULKAN").ok();
+    if should_disable_windows_vulkan(cfg!(windows), vk_visible_set, opt_in.as_deref()) {
+        // Avoid ggml-vulkan.dll crashes (0xc0000409) on Windows AMD iGPUs by defaulting to CPU
+        // unless the user explicitly sets GGML_VK_VISIBLE_DEVICES or CALLEGA_STT_VULKAN=1.
+        std::env::set_var("GGML_VK_VISIBLE_DEVICES", "");
+    }
+}
+
 impl Runtime {
     fn load(dir: &Path) -> Result<Self, String> {
+        configure_vulkan_env_if_needed();
         let path = dir.join(LIBRARY);
         let cdir = path_string(dir)?;
         // SAFETY: the release archive is SHA-pinned; the ABI below is v0.6.0.
@@ -196,5 +221,20 @@ pub(super) fn delete(model: &Path) -> Result<(), String> {
     match std::fs::remove_file(model) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_disable_windows_vulkan;
+
+    #[test]
+    fn disables_vulkan_on_windows_by_default() {
+        assert!(should_disable_windows_vulkan(true, false, None));
+        assert!(should_disable_windows_vulkan(true, false, Some("0")));
+        assert!(!should_disable_windows_vulkan(true, false, Some("1")));
+        assert!(!should_disable_windows_vulkan(true, false, Some("true")));
+        assert!(!should_disable_windows_vulkan(true, true, None));
+        assert!(!should_disable_windows_vulkan(false, false, None));
     }
 }

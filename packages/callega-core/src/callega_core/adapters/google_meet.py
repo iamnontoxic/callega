@@ -149,8 +149,6 @@ class GoogleMeetAdapter(PlatformAdapter):
     def browser_launch_options(self, *, headed: bool, auth_profile_dir: Optional[Path] = None) -> dict[str, Any]:
         exe = resolve_browser_executable(prefer_system_chrome=True)
         args = build_webrtc_chrome_args(headed=headed, offscreen=not headed)
-        if not any(a.startswith("--lang=") for a in args):
-            args = [*args, "--lang=en-US"]
         opts: dict[str, Any] = {
             "headless": False,
             "args": args,
