@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/callega-protocol", "crates/callega-daemon", "crates/callega-mcp"]
+# Остальные крейты (callega-daemon, callega-mcp, apps/desktop/src-tauri)
+# добавляются в следующих волнах, чтобы workspace сразу собирался зелёным.
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Callega contributors"]
+repository = "https://github.com/callega/callega"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+uuid = { version = "1.0", features = ["v4", "serde"] }
+thiserror = "2.0"
+tokio = { version = "1.0", features = ["full"] }
+axum = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

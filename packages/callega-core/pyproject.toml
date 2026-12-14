@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "callega-core"
+version = "0.1.0"
+description = "Callega Python WebRTC Worker Core: per-speaker audio, screen capture, voice dialogue with barge-in, CE sandbox, proactive summaries, and JSONL IPC."
+license = { text = "MIT" }
+authors = [{ name = "Callega Contributors" }]
+requires-python = ">=3.11"
+dependencies = [
+  "pydantic>=2.0",
+  "PyYAML>=6.0",
+  "Pillow>=10.0",
+  "playwright>=1.45.0; sys_platform != 'android'",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+]
+
+[project.scripts]
+callega-worker = "callega_core.runner:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "callega-desktop"
+version = "0.1.0"
+description = "Callega Desktop — Tauri v2 shell for Bot Farm, Live Workspace & CE Sandbox"
+authors = ["Callega contributors"]
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "callega_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+arboard = "3"
+cpal = "0.15"
+uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_DataExchange", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

@@ -1,0 +1,137 @@
+# ============================================================================
+# Callega — 1-клик локальный речевой стек (STT + постобработка + TTS)
+# ============================================================================
+#
+# Запуск:     docker compose -f docker/local-ai.compose.yml up -d
+# Остановка:  docker compose -f docker/local-ai.compose.yml down
+# Статус:     docker compose -f docker/local-ai.compose.yml ps
+#
+# Что поднимается (все порты привязаны только к 127.0.0.1):
+#   1. gigaam-v4        — STT (распознавание речи),      http://127.0.0.1:8765
+#                        POST /v1/audio/transcriptions
+#                        ВАЖНО: в multipart-запросах к моделям gigaam* поле
+#                        `language` НЕ передавать — сервис отклоняет запрос.
+#   2. stt-postprocess  — пунктуация Silero TE v2,        http://127.0.0.1:8767
+#                        GET /health
+#   3. teratts          — TTS TeraTTS v2 (ru_m5, 24 kHz), http://127.0.0.1:8774
+#                        POST /tts, GET /health, POST /warmup (прогрев)
+#
+# Проверка после старта (со стороны хоста):
+#   curl http://127.0.0.1:8765/v1/models   # STT: 200 + список моделей
+#   curl http://127.0.0.1:8767/health      # постобработка: 200
+#   curl http://127.0.0.1:8774/health      # TTS: 200
+#   curl -X POST http://127.0.0.1:8774/warmup   # прогрев TTS перед звонком
+#
+# ----------------------------------------------------------------------------
+# РУЧНАЯ НАСТРОЙКА ЭНДПОИНТОВ (вместо этого compose-файла)
+# ----------------------------------------------------------------------------
+# Callega не требует именно этот стек — в настройках Desktop UI («Речь» →
+# «Подключить вручную») или в конфиге daemon можно указать любые локальные
+# или внешние эндпоинты:
+#
+#   STT:  любой OpenAI-совместимый /v1/audio/transcriptions
+#         (faster-whisper, whisper.cpp server, whisper-asr-webservice...),
+#         fallback — DOM-субтитры Google Meet.
+#   Постобработка (опционально): /health-совместимый сервис пунктуации
+#         (например, silero-punctuation) — можно отключить.
+#   TTS:  TeraTTS v2 (POST /tts + /warmup, WAV 24 kHz), Silero TTS, Piper
+#         или облачный провайдер — облако только по явному разрешению.
+#
+# Требование Callega к ручным эндпоинтам: HTTP 200 от /health недостаточно —
+# проверяется фактическое распознавание тестового звука и декодируемый
+# аудиоответ синтеза, после чего нажимается явное «Сохранить».
+#
+# ----------------------------------------------------------------------------
+# ПРИМЕЧАНИЕ ПО ОБРАЗАМ
+# ----------------------------------------------------------------------------
+# gigaam-v4 (wavo) — публичный образ из ghcr.io, скачается автоматически.
+# stt-postprocess:silero-te-v2 и teratts:v2-distilled — локальные образы:
+# соберите/импортируйте их заранее (docker build -t <имя> <контекст> или
+# docker load < image.tar), иначе `up` завершится ошибкой "image not found".
+#
+# GPU (NVIDIA): у gigaam-v4 замените `--backend cpu` на `--backend cuda`,
+# раскомментируйте `gpus: all` и `NVIDIA_DRIVER_CAPABILITIES`, а у teratts
+# уберите `CUDA_VISIBLE_DEVICES=""` (по умолчанию здесь CPU-вариант, чтобы
+# стек поднимался на любой машине; модели выгружаются после простоя —
+# wavo `--unload-after 10m`, teratts `TERATTS_IDLE_UNLOAD_SECONDS=1800`).
+# ============================================================================
+
+name: callega-local-ai
+
+services:
+
+  # --- STT: GigaAM-v4 через wavo --------------------------------------------
+  gigaam-v4:
+    image: ghcr.io/vladkens/wavo:0.7.1
+    container_name: callega-gigaam-v4
+    command: >
+      serve gigaam-v4
+      --host 0.0.0.0
+      --port 8765
+      --backend cpu
+      --unload-after 10m
+    ports:
+      - "127.0.0.1:8765:8765"
+    restart: unless-stopped
+    # GPU-вариант (NVIDIA): раскомментируйте и смените --backend cpu на cuda
+    # gpus: all
+    # environment:
+    #   NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
+    #
+    # Healthcheck: образ wavo — одиночный статический бинарь без curl/wget/python,
+    # поэтому HEALTHCHECK изнутри контейнера невозможен. Живость STT Callega
+    # проверяет своим preflight-зондом со стороны хоста:
+    #   curl -fsS http://127.0.0.1:8765/v1/models
+    # Полезная нагрузка — POST /v1/audio/transcriptions (multipart, БЕЗ поля `language`).
+
+  # --- STT постобработка: пунктуация Silero TE v2 ---------------------------
+  stt-postprocess:
+    image: stt-postprocess:silero-te-v2   # локальный образ — соберите заранее
+    container_name: callega-stt-postprocess
+    environment:
+      STT_PP_HOST: "0.0.0.0"
+      STT_PP_PORT: "8767"
+      STT_PP_MODEL_PATH: "/models/v2_4lang_q.pt"
+      STT_PP_MODEL_SHA256: "c376f114beb5d699bbd6030f09fdb52924f753cc074c242c170fd62869626d4b"
+      STT_PP_THREADS: "4"
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+    ports:
+      - "127.0.0.1:8767:8767"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8767/health', timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  # --- TTS: TeraTTS v2 distilled (ru_m5, 24 kHz, RUAccent) ------------------
+  teratts:
+    image: teratts:v2-distilled          # локальный образ — соберите заранее
+    container_name: callega-teratts
+    environment:
+      TERATTS_DIFFUSION_MODEL: "distilled"
+      TERATTS_MODEL_DIR: "/models"
+      TERATTS_SPEAKER: "ru_m5"
+      TERATTS_SAMPLE_RATE: "24000"
+      TERATTS_RUACCENT_MODE: "full"
+      TERATTS_NUM_THREADS: "8"
+      TERATTS_IDLE_UNLOAD_SECONDS: "1800"
+      # CPU-вариант; для GPU уберите следующую строку и добавьте `gpus: all`
+      CUDA_VISIBLE_DEVICES: ""
+      HF_HOME: "/models/hf"
+      HF_HUB_OFFLINE: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      TRANSFORMERS_OFFLINE: "1"
+    ports:
+      - "127.0.0.1:8774:8000"           # хост:8774 -> контейнер:8000
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).status==200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 120s                 # модели грузятся дольше STT
+      retries: 3
+    # Прогрев перед звонком (снимает задержку первого ответа):
+    #   curl -X POST http://127.0.0.1:8774/warmup

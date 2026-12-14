@@ -1,0 +1,18 @@
+[project]
+name = "callega-workspace"
+version = "0.1.0"
+description = "Callega — Open-Source AI Meeting Colleague (Python WebRTC Worker workspace)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = ["callega-core"]
+
+[tool.uv.workspace]
+members = ["packages/callega-core"]
+
+[tool.uv.sources]
+callega-core = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["packages/callega-core/tests"]
+pythonpath = ["packages/callega-core/src"]

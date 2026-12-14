@@ -1,0 +1,2656 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MeetBot — Windows Desktop App & Universal MCP Hub</title>
+  <style>
+    :root {
+      --font-sans: 'Segoe UI Variable Text', 'Segoe UI Variable', 'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+      --font-display: 'Segoe UI Variable Display', 'Segoe UI Variable', 'Segoe UI', 'Inter', sans-serif;
+      --font-mono: 'Cascadia Code', 'JetBrains Mono', 'Fira Code', Consolas, monospace;
+      --radius-xs: 7px;
+      --radius-sm: 10px;
+      --radius-md: 14px;
+      --radius-lg: 18px;
+      --transition: 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+
+    [data-theme="dark"] {
+      --bg-mica: #111214;
+      --bg-mica-grad: radial-gradient(1100px 560px at 14% -12%, rgba(255, 255, 255, 0.045), transparent 58%), radial-gradient(820px 440px at 92% 0%, rgba(255, 255, 255, 0.025), transparent 52%), #111214;
+      --grain-opacity: 0.045;
+      --bg-sidebar: rgba(19, 20, 23, 0.84);
+      --bg-titlebar: rgba(16, 17, 19, 0.90);
+      --bg-surface: rgba(25, 26, 30, 0.86);
+      --bg-surface-solid: #191A1E;
+      --bg-elevated: rgba(34, 36, 41, 0.92);
+      --bg-hover: rgba(255, 255, 255, 0.055);
+      --bg-active: rgba(255, 255, 255, 0.10);
+      --bg-input: rgba(13, 14, 16, 0.86);
+      --bg-code: #0D0E10;
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --border-accent: rgba(255, 255, 255, 0.30);
+      --text-primary: #F5F5F7;
+      --text-secondary: #A1A3AA;
+      --text-muted: #6E717A;
+      --accent: #FFFFFF;
+      --accent-fg: #111214;
+      --accent-hover: #E4E5E9;
+      --accent-soft: rgba(255, 255, 255, 0.09);
+      --green: #34D399;
+      --green-soft: rgba(52, 211, 153, 0.11);
+      --amber: #EAB308;
+      --amber-soft: rgba(234, 179, 8, 0.11);
+      --rose: #F87171;
+      --rose-soft: rgba(248, 113, 113, 0.11);
+      --cyan: #B4B7C0;
+      --cyan-soft: rgba(255, 255, 255, 0.08);
+      --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.34);
+      --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.72);
+    }
+
+    [data-theme="light"] {
+      --bg-mica: #F4F4F5;
+      --bg-mica-grad: radial-gradient(1100px 550px at 8% -10%, rgba(17, 18, 20, 0.045), transparent 56%), radial-gradient(850px 460px at 94% 0%, rgba(17, 18, 20, 0.025), transparent 50%), #F4F4F5;
+      --grain-opacity: 0.024;
+      --bg-sidebar: rgba(248, 248, 249, 0.88);
+      --bg-titlebar: rgba(244, 244, 245, 0.92);
+      --bg-surface: rgba(255, 255, 255, 0.92);
+      --bg-surface-solid: #FFFFFF;
+      --bg-elevated: #F2F2F4;
+      --bg-hover: rgba(17, 18, 20, 0.045);
+      --bg-active: rgba(17, 18, 20, 0.085);
+      --bg-input: #FFFFFF;
+      --bg-code: #EFEFF1;
+      --border-subtle: rgba(17, 18, 20, 0.09);
+      --border-strong: rgba(17, 18, 20, 0.18);
+      --border-accent: rgba(17, 18, 20, 0.34);
+      --text-primary: #111214;
+      --text-secondary: #52545C;
+      --text-muted: #7B7E88;
+      --accent: #141518;
+      --accent-fg: #FFFFFF;
+      --accent-hover: #27292F;
+      --accent-soft: rgba(17, 18, 20, 0.075);
+      --green: #16A34A;
+      --green-soft: rgba(22, 163, 74, 0.10);
+      --amber: #CA8A04;
+      --amber-soft: rgba(202, 138, 4, 0.11);
+      --rose: #DC2626;
+      --rose-soft: rgba(220, 38, 38, 0.10);
+      --cyan: #52545C;
+      --cyan-soft: rgba(17, 18, 20, 0.06);
+      --shadow-card: 0 4px 18px rgba(17, 18, 20, 0.055);
+      --shadow-modal: 0 24px 60px rgba(17, 18, 20, 0.18);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      line-height: 1.45;
+      color: var(--text-primary);
+      background: var(--bg-mica-grad);
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+      position: relative;
+    }
+    /* Subtle matte film grain texture matching MeetBot brand mark */
+    body::before {
+      content: '';
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 999;
+      opacity: var(--grain-opacity);
+      background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+      background-size: 180px 180px;
+    }
+
+    input, textarea, select, pre, code {
+      font-family: inherit;
+      user-select: text;
+    }
+    input[type="range"] {
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+    ::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
+
+    /* App Frame */
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    /* Windows 11 Native Titlebar */
+    .titlebar {
+      height: 40px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-left: 14px;
+      background: var(--bg-titlebar);
+      backdrop-filter: blur(20px);
+      border-bottom: 1px solid var(--border-subtle);
+      z-index: 20;
+    }
+    .titlebar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .app-logo {
+      width: 28px;
+      height: 22px;
+      border-radius: 7px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-primary);
+      padding: 3px 4px;
+    }
+    .app-name {
+      font-family: var(--font-display);
+      font-weight: 600;
+      font-size: 13px;
+      letter-spacing: -0.01em;
+    }
+    .app-version {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      background: var(--bg-hover);
+      border: 1px solid var(--border-subtle);
+      padding: 1px 6px;
+      border-radius: 99px;
+    }
+    .titlebar-center {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 3px 10px;
+      border-radius: 99px;
+      font-size: 11.5px;
+      font-weight: 500;
+      background: var(--green-soft);
+      color: var(--green);
+      border: 1px solid rgba(34, 197, 94, 0.25);
+      font-variant-numeric: tabular-nums;
+    }
+    .live-pill.idle {
+      background: var(--bg-hover);
+      color: var(--text-secondary);
+      border-color: var(--border-subtle);
+    }
+    .pulse-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.7);
+      animation: pulse 1.8s infinite;
+    }
+    .live-pill.idle .pulse-dot {
+      background: var(--text-muted);
+      animation: none;
+    }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55); }
+      70% { box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
+    }
+    .titlebar-right {
+      display: flex;
+      align-items: center;
+      height: 100%;
+    }
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 26px;
+      padding: 0 10px;
+      margin-right: 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      cursor: pointer;
+      transition: var(--transition);
+    }
+    .theme-btn:hover {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+      background: var(--bg-elevated);
+    }
+    .win-controls {
+      display: flex;
+      height: 100%;
+    }
+    .win-ctrl {
+      width: 44px;
+      height: 100%;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 120ms;
+    }
+    .win-ctrl:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .win-ctrl.close:hover { background: #E81123; color: #FFFFFF; }
+
+    /* Body Layout */
+    .app-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+    }
+
+    /* Sidebar */
+    .sidebar {
+      width: 204px;
+      flex-shrink: 0;
+      background: var(--bg-sidebar);
+      backdrop-filter: blur(22px);
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      padding: 14px 10px 12px;
+    }
+    .icon-btn {
+      height: 28px;
+      padding: 0 9px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border-subtle);
+      background: transparent;
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: var(--transition);
+    }
+    .icon-btn:hover {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+      background: var(--bg-hover);
+    }
+    .status-pill-mini {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font-size: 12px;
+      cursor: pointer;
+      transition: var(--transition);
+      margin-bottom: 6px;
+    }
+    .status-pill-mini:hover {
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+    .status-pill-mini .left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 7, 12, 0.56);
+      backdrop-filter: blur(6px);
+      display: none;
+      justify-content: flex-end;
+      z-index: 120;
+    }
+    .drawer-backdrop.open { display: flex; }
+    .drawer {
+      width: min(460px, 100vw);
+      height: 100%;
+      background: var(--bg-surface-solid);
+      border-left: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-modal);
+      display: flex;
+      flex-direction: column;
+      animation: slideInRight 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    @keyframes slideInRight {
+      from { transform: translateX(28px); opacity: 0; }
+      to { transform: translateX(0); opacity: 1; }
+    }
+    .drawer-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .drawer-title {
+      font-family: var(--font-display);
+      font-size: 16px;
+      font-weight: 650;
+    }
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px 20px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .drawer-section {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .drawer-section-title {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+    }
+    .drawer-card {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .drawer-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border-subtle);
+    }
+    .drawer-row:first-child {
+      padding-top: 0;
+      border-top: none;
+    }
+    .advanced-details {
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      overflow: hidden;
+    }
+    .advanced-summary {
+      list-style: none;
+      padding: 12px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      transition: var(--transition);
+    }
+    .advanced-summary::-webkit-details-marker { display: none; }
+    .advanced-summary:hover { color: var(--text-primary); background: var(--bg-hover); }
+    .advanced-summary .chev { transition: transform 160ms ease; }
+    .advanced-details[open] .advanced-summary .chev { transform: rotate(180deg); }
+    .advanced-body {
+      padding: 4px 14px 14px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .json-details summary {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      cursor: pointer;
+      user-select: none;
+      margin-top: 2px;
+    }
+    .json-details summary:hover { color: var(--text-primary); }
+    .link-btn {
+      border: none;
+      background: none;
+      color: var(--text-muted);
+      font-size: 11.5px;
+      cursor: pointer;
+      padding: 2px 4px;
+      transition: var(--transition);
+    }
+    .link-btn:hover { color: var(--text-primary); }
+    .nav-section-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      padding: 0 10px 8px;
+    }
+    .nav-list {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .nav-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: left;
+      transition: var(--transition);
+      width: 100%;
+    }
+    .nav-item:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+    .nav-item.active {
+      background: var(--bg-active);
+      color: var(--text-primary);
+      border-color: var(--border-accent);
+    }
+    .nav-item.active svg { color: var(--accent); }
+    .nav-badge {
+      margin-left: auto;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 99px;
+      background: var(--bg-hover);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-subtle);
+    }
+    .nav-badge.live {
+      background: var(--green-soft);
+      color: var(--green);
+      border-color: rgba(34, 197, 94, 0.25);
+    }
+    .nav-badge.warn {
+      background: var(--amber-soft);
+      color: var(--amber);
+      border-color: rgba(245, 158, 11, 0.25);
+    }
+
+    .sidebar-footer {
+      margin-top: auto;
+      padding-top: 12px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .stack-mini {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .stack-mini-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .stack-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+    .stack-row .left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--green);
+      flex-shrink: 0;
+    }
+    .dot.amber { background: var(--amber); }
+    .dot.muted { background: var(--text-muted); }
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+    /* Main Content Area */
+    .main-area {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .screen {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      flex-direction: column;
+      overflow: hidden;
+      animation: fadeIn 180ms ease-out;
+    }
+    .screen.active { display: flex; }
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(3px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Reusable Components */
+    .card {
+      background: var(--bg-surface);
+      backdrop-filter: blur(18px);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      box-shadow: var(--shadow-card);
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: var(--transition);
+      white-space: nowrap;
+    }
+    .btn:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-fg);
+      font-weight: 600;
+    }
+    .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .btn-danger {
+      background: var(--rose-soft);
+      border-color: rgba(248, 113, 113, 0.32);
+      color: var(--rose);
+    }
+    .btn-danger:hover { background: var(--rose); color: #111214; }
+    .btn-sm { height: 27px; padding: 0 9px; font-size: 11.5px; border-radius: var(--radius-xs); }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 99px;
+      font-size: 11px;
+      font-weight: 500;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .badge-meet { background: var(--green-soft); color: var(--green); border-color: rgba(52, 211, 153, 0.24); }
+    .badge-telemost { background: var(--amber-soft); color: var(--amber); border-color: rgba(234, 179, 8, 0.26); }
+    .badge-accent { background: var(--accent-soft); color: var(--text-primary); border-color: var(--border-strong); }
+    .badge-cyan { background: var(--cyan-soft); color: var(--text-secondary); border-color: var(--border-subtle); }
+    .badge-neutral { background: var(--bg-hover); color: var(--text-secondary); border-color: var(--border-subtle); }
+    .badge-rose { background: var(--rose-soft); color: var(--rose); border-color: rgba(248, 113, 113, 0.24); }
+
+    .input {
+      height: 32px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-input);
+      color: var(--text-primary);
+      font-size: 12.5px;
+      outline: none;
+      transition: var(--transition);
+    }
+    .input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+    .input::placeholder { color: var(--text-muted); }
+
+    /* ================= SCREEN 1: LIVE MISSION CONTROL ================= */
+    .connect-bar {
+      margin: 14px 16px 12px;
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .url-box {
+      flex: 1;
+      min-width: 260px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 0 10px;
+      height: 36px;
+      transition: var(--transition);
+    }
+    .url-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+    .url-box input {
+      flex: 1;
+      border: none;
+      background: transparent;
+      color: var(--text-primary);
+      font-size: 12.5px;
+      outline: none;
+      min-width: 0;
+    }
+    .quick-url-switch {
+      display: inline-flex;
+      gap: 4px;
+    }
+    .quick-url-pill {
+      font-size: 10.5px;
+      padding: 2px 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-hover);
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+    .quick-url-pill:hover { color: var(--text-primary); border-color: var(--border-strong); }
+
+    .segmented {
+      display: inline-flex;
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 3px;
+      gap: 2px;
+    }
+    .seg-btn {
+      height: 28px;
+      padding: 0 11px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: var(--transition);
+      white-space: nowrap;
+    }
+    .seg-btn.active {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      box-shadow: 0 1px 3px rgba(0,0,0,0.18);
+    }
+
+    .live-grid {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 356px;
+      gap: 12px;
+      padding: 0 16px 14px;
+    }
+
+    /* Transcript Panel */
+    .transcript-panel {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .panel-header {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .meeting-title-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .meeting-title {
+      font-family: var(--font-display);
+      font-weight: 600;
+      font-size: 14.5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    /* Animated Audio Wave */
+    .wave {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      height: 16px;
+    }
+    .wave span {
+      width: 2.5px;
+      border-radius: 2px;
+      background: var(--green);
+      animation: waveBar 1.1s ease-in-out infinite;
+    }
+    .wave span:nth-child(1) { height: 6px; animation-delay: 0s; }
+    .wave span:nth-child(2) { height: 14px; animation-delay: 0.15s; }
+    .wave span:nth-child(3) { height: 10px; animation-delay: 0.3s; }
+    .wave span:nth-child(4) { height: 15px; animation-delay: 0.45s; }
+    .wave span:nth-child(5) { height: 7px; animation-delay: 0.6s; }
+    .wave.paused span { animation: none; height: 4px; background: var(--text-muted); }
+    @keyframes waveBar {
+      0%, 100% { transform: scaleY(0.35); }
+      50% { transform: scaleY(1); }
+    }
+
+    .transcript-toolbar {
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .speaker-filters {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .chip {
+      height: 25px;
+      padding: 0 9px;
+      border-radius: 99px;
+      border: 1px solid var(--border-subtle);
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      cursor: pointer;
+      transition: var(--transition);
+    }
+    .chip:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .chip.active {
+      background: var(--accent-soft);
+      border-color: var(--border-accent);
+      color: var(--accent);
+      font-weight: 500;
+    }
+
+    .transcript-feed {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .utterance {
+      display: flex;
+      gap: 11px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: var(--bg-hover);
+      transition: var(--transition);
+    }
+    .utterance.speaking {
+      border-color: rgba(34, 197, 94, 0.32);
+      background: linear-gradient(90deg, rgba(34, 197, 94, 0.08), transparent 65%);
+    }
+    .utterance.ai-utterance {
+      border-color: var(--border-accent);
+      background: linear-gradient(90deg, var(--accent-soft), transparent 70%);
+    }
+    .avatar {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 600;
+      font-size: 12px;
+      color: #fff;
+      flex-shrink: 0;
+      position: relative;
+    }
+    .utterance.speaking .avatar::after {
+      content: '';
+      position: absolute;
+      inset: -3px;
+      border-radius: 11px;
+      border: 2px solid var(--green);
+      animation: vadRing 1.4s ease-out infinite;
+    }
+    @keyframes vadRing {
+      0% { opacity: 0.9; transform: scale(0.98); }
+      100% { opacity: 0; transform: scale(1.16); }
+    }
+    .utt-body { flex: 1; min-width: 0; }
+    .utt-meta {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin-bottom: 3px;
+      flex-wrap: wrap;
+    }
+    .utt-speaker { font-weight: 600; font-size: 13px; }
+    .utt-role { font-size: 10.5px; color: var(--text-muted); }
+    .utt-time {
+      margin-left: auto;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+    .utt-text {
+      font-size: 13.2px;
+      color: var(--text-primary);
+      line-height: 1.5;
+      user-select: text;
+    }
+    .utt-text mark {
+      background: var(--amber-soft);
+      color: var(--text-primary);
+      border-radius: 3px;
+      padding: 0 2px;
+    }
+    .screen-event-inline {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 8px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px dashed var(--border-strong);
+      background: var(--bg-elevated);
+      font-size: 12px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: var(--transition);
+    }
+    .screen-event-inline:hover { border-color: var(--accent); color: var(--text-primary); }
+
+    /* Right Context Column */
+    .context-col {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-height: 0;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+    .ctx-card {
+      padding: 12px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .ctx-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .agent-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 8px 9px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-hover);
+      border: 1px solid var(--border-subtle);
+    }
+    .agent-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .agent-info { flex: 1; min-width: 0; }
+    .agent-name-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .agent-name { font-weight: 600; font-size: 12.5px; }
+    .agent-action {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Slides Feed */
+    .slide-card {
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      overflow: hidden;
+      cursor: pointer;
+      transition: var(--transition);
+    }
+    .slide-card:hover { border-color: var(--accent); transform: translateY(-1px); }
+    .slide-thumb {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #0E1118;
+      position: relative;
+      overflow: hidden;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .slide-thumb svg { width: 100%; height: 100%; display: block; }
+    .slide-overlay-tag {
+      position: absolute;
+      bottom: 7px;
+      right: 7px;
+      background: rgba(11, 13, 18, 0.82);
+      color: #E2E8F0;
+      border: 1px solid rgba(255,255,255,0.16);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+    .slide-body { padding: 8px 10px; }
+    .slide-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 4px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+    .slide-summary {
+      font-size: 11.8px;
+      color: var(--text-secondary);
+      line-height: 1.4;
+    }
+
+    /* Voice Assistant Panel */
+    .voice-box {
+      border: 1px solid var(--border-accent);
+      background: linear-gradient(180deg, var(--accent-soft), var(--bg-surface) 55%);
+    }
+    .voice-box.standby {
+      border-color: var(--border-subtle);
+      background: var(--bg-surface);
+    }
+    .voice-stats {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .say-row {
+      display: flex;
+      gap: 6px;
+    }
+    .say-row .input { flex: 1; min-width: 0; }
+
+    /* ================= SCREEN 2: 1-CLICK SETUP WIZARD ================= */
+    .scroll-screen {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 18px 22px 24px;
+    }
+    .screen-header {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+    .screen-title {
+      font-family: var(--font-display);
+      font-size: 20px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+    }
+    .screen-sub {
+      font-size: 13px;
+      color: var(--text-secondary);
+      margin-top: 3px;
+    }
+    .progress-bar-wrap {
+      margin-bottom: 16px;
+      padding: 13px 16px;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+    .progress-track {
+      flex: 1;
+      height: 7px;
+      border-radius: 99px;
+      background: var(--bg-hover);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      border-radius: 99px;
+      background: var(--accent);
+      transition: width 320ms ease;
+    }
+    .wizard-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .check-card {
+      padding: 15px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .check-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .check-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: var(--bg-hover);
+      border: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+    .check-title { font-weight: 600; font-size: 14px; }
+    .check-desc { font-size: 12.2px; color: var(--text-secondary); line-height: 1.45; }
+    .check-foot {
+      margin-top: auto;
+      padding-top: 8px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .mcp-connect-card {
+      padding: 16px 18px;
+    }
+    .tabs-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      border-bottom: 1px solid var(--border-subtle);
+      padding-bottom: 10px;
+      margin: 12px 0;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      height: 30px;
+      padding: 0 12px;
+      border-radius: var(--radius-xs);
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: var(--transition);
+    }
+    .tab-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .tab-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--border-accent);
+      color: var(--accent);
+    }
+    .code-box {
+      position: relative;
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 13px 14px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      color: var(--text-primary);
+      overflow-x: auto;
+    }
+    .code-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    /* ================= SCREEN 3: MEETINGS & AGENT AUDIT HISTORY ================= */
+    .history-layout {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 340px minmax(0, 1fr);
+      gap: 14px;
+      padding: 14px 16px;
+    }
+    .history-list-col {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .history-filters {
+      padding: 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .history-items {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .meeting-row {
+      padding: 11px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: transparent;
+      cursor: pointer;
+      transition: var(--transition);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .meeting-row:hover { background: var(--bg-hover); }
+    .meeting-row.active {
+      background: var(--bg-active);
+      border-color: var(--border-accent);
+    }
+    .meeting-row-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .meeting-row-title { font-weight: 600; font-size: 13px; line-height: 1.35; }
+    .meeting-row-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      flex-wrap: wrap;
+    }
+
+    .history-detail-col {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .detail-header {
+      padding: 14px 16px 10px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .detail-top-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .detail-content {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 14px 16px;
+    }
+    .audit-timeline {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .audit-item {
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .audit-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .audit-tool-call {
+      font-family: var(--font-mono);
+      font-size: 11.8px;
+      padding: 6px 9px;
+      border-radius: 6px;
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+    }
+    .slides-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    /* ================= SCREEN 4: SETTINGS & MCP HUB ================= */
+    .settings-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .setting-card {
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+    }
+    .setting-card h3 {
+      font-family: var(--font-display);
+      font-size: 15px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border-subtle);
+    }
+    .setting-label { font-size: 13px; font-weight: 500; }
+    .setting-hint { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
+
+    /* Switch */
+    .switch {
+      position: relative;
+      width: 38px;
+      height: 21px;
+      flex-shrink: 0;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      inset: 0;
+      background: var(--border-strong);
+      border-radius: 99px;
+      cursor: pointer;
+      transition: var(--transition);
+    }
+    .slider::before {
+      content: '';
+      position: absolute;
+      width: 15px;
+      height: 15px;
+      left: 3px;
+      top: 3px;
+      border-radius: 50%;
+      background: #fff;
+      transition: var(--transition);
+    }
+    .switch input:checked + .slider { background: var(--accent); }
+    .switch input:checked + .slider::before { transform: translateX(17px); background: var(--accent-fg); }
+
+    .theme-cards {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .theme-card {
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      border: 1.5px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      transition: var(--transition);
+    }
+    .theme-card.active { border-color: var(--accent); background: var(--accent-soft); }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 7, 12, 0.72);
+      backdrop-filter: blur(8px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      padding: 24px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: min(820px, 100%);
+      max-height: 90vh;
+      overflow-y: auto;
+      background: var(--bg-surface-solid);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-modal);
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .modal-preview {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      border: 1px solid var(--border-subtle);
+      background: #0E1118;
+    }
+    .modal-preview svg { width: 100%; height: 100%; display: block; }
+
+    /* Toast */
+    .toast-container {
+      position: fixed;
+      bottom: 18px;
+      right: 18px;
+      z-index: 200;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .toast {
+      background: var(--bg-surface-solid);
+      border: 1px solid var(--border-strong);
+      color: var(--text-primary);
+      padding: 9px 14px;
+      border-radius: var(--radius-sm);
+      box-shadow: var(--shadow-card);
+      font-size: 12.5px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      animation: fadeIn 180ms ease;
+    }
+
+    @media (max-width: 1120px) {
+      .live-grid { grid-template-columns: minmax(0, 1fr) 310px; }
+      .wizard-grid, .settings-grid { grid-template-columns: 1fr; }
+      .history-layout { grid-template-columns: 280px minmax(0, 1fr); }
+    }
+    @media (max-width: 760px) {
+      .titlebar { padding: 0 10px; gap: 8px; }
+      .app-version, .win-controls, .nav-section-label, .sidebar-footer { display: none; }
+      .titlebar-center { overflow: hidden; }
+      .live-pill { white-space: nowrap; font-size: 11px; padding: 3px 8px; }
+      .app-body { flex-direction: column; }
+      .sidebar {
+        width: 100%;
+        border-right: none;
+        border-bottom: 1px solid var(--border-subtle);
+        padding: 8px 10px;
+      }
+      .nav-list { flex-direction: row; overflow-x: auto; gap: 6px; }
+      .nav-item { width: auto; white-space: nowrap; flex-shrink: 0; padding: 6px 10px; font-size: 12px; }
+      .main-content { padding: 12px; }
+      .live-grid, .history-layout, .wizard-grid, .settings-grid { grid-template-columns: 1fr; }
+      .session-bar { flex-wrap: wrap; gap: 8px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Windows 11 Titlebar -->
+    <header class="titlebar">
+      <div class="titlebar-left">
+        <div class="app-logo" aria-hidden="true">
+          <svg width="20" height="12" viewBox="0 0 432 254" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path fill="currentColor" d="M122 0H132C152.5 0 165 12.5 165 33V45C165 72.3 181.7 89 209 89H221C241.5 89 254 101.5 254 122V134C254 161.3 270.7 178 298 178H312C339.3 178 356 161.3 356 134V120C356 92.7 339.3 76 312 76H300C279.5 76 267 63.5 267 43V33C267 12.5 279.5 0 300 0H310C330.5 0 343 12.5 343 33V45C343 72.3 359.7 89 387 89H399C419.5 89 432 101.5 432 122V132C432 152.5 419.5 165 399 165H387C359.7 165 343 181.7 343 209V221C343 241.5 330.5 254 310 254H300C279.5 254 267 241.5 267 221V209C267 181.7 250.3 165 223 165H211C190.5 165 178 152.5 178 132V120C178 92.7 161.3 76 134 76H120C92.7 76 76 92.7 76 120V134C76 161.3 92.7 178 120 178H132C152.5 178 165 190.5 165 211V221C165 241.5 152.5 254 132 254H122C101.5 254 89 241.5 89 221V209C89 181.7 72.3 165 45 165H33C12.5 165 0 152.5 0 132V122C0 101.5 12.5 89 33 89H45C72.3 89 89 72.3 89 45V33C89 12.5 101.5 0 122 0Z"/>
+          </svg>
+        </div>
+        <span class="app-name">MeetBot</span>
+      </div>
+
+      <div class="titlebar-center">
+        <div class="live-pill" id="titlebarLivePill">
+          <span class="pulse-dot"></span>
+          <span id="titlebarLiveText">В эфире · Google Meet · 14:32</span>
+        </div>
+      </div>
+
+      <div class="titlebar-right">
+        <button class="icon-btn" id="openSettingsTopBtn" onclick="openSettings()" title="Настройки">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+          <span>Настройки</span>
+        </button>
+        <button class="theme-btn" id="themeToggleBtn" title="Переключить тему">
+          <svg id="themeIcon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <span id="themeLabel">Светлая</span>
+        </button>
+        <div class="win-controls" aria-label="Управление окном">
+          <button class="win-ctrl" title="Свернуть" onclick="showToast('Окно свёрнуто в трей Windows')">
+            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.1"/></svg>
+          </button>
+          <button class="win-ctrl" title="Развернуть" onclick="showToast('Режим окна переключён')">
+            <svg width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
+          </button>
+          <button class="win-ctrl close" title="Закрыть" onclick="showToast('MeetBot продолжает работу в фоне')">
+            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.1"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div class="app-body">
+      <!-- Minimal Left Sidebar -->
+      <aside class="sidebar">
+        <nav class="nav-list">
+          <button class="nav-item active" data-screen="live">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
+            <span>Звонок</span>
+            <span class="nav-badge live" id="navLiveBadge">LIVE</span>
+          </button>
+          <button class="nav-item" data-screen="history">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
+            <span>История</span>
+            <span class="nav-badge">4</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <button class="status-pill-mini" id="sidebarReadyBtn" onclick="openSettings()">
+            <span class="left"><span class="dot" id="sidebarReadyDot" style="background:var(--amber);"></span><span id="sidebarReadyText">1 вход не выполнен</span></span>
+            <span style="color:var(--text-muted);">→</span>
+          </button>
+          <button class="nav-item" onclick="openSettings()">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+            <span>Настройки</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Main Area -->
+      <main class="main-area">
+        <!-- ==================== SCREEN 1: LIVE WORKSPACE ==================== -->
+        <section class="screen active" id="screen-live">
+          <!-- Quick Connect Bar -->
+          <div class="card connect-bar">
+            <div class="url-box">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--text-muted); flex-shrink:0;"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+              <input id="meetingUrlInput" type="text" value="https://meet.google.com/kxv-mnpq-rty" placeholder="Вставьте ссылку Google Meet или Яндекс Телемост..." />
+              <span class="badge badge-meet" id="platformBadge">Google Meet</span>
+            </div>
+
+            <div class="segmented" role="tablist" aria-label="Режим работы">
+              <button class="seg-btn" id="modeSecretaryBtn" onclick="setBotMode('secretary')">Тихий</button>
+              <button class="seg-btn active" id="modeVoiceBtn" onclick="setBotMode('voice')">Голос</button>
+            </div>
+
+            <button class="btn btn-danger" id="callToggleBtn" onclick="toggleCallState()">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+              <span id="callToggleLabel">Остановить</span>
+            </button>
+          </div>
+
+          <!-- Live 2-Column Workspace -->
+          <div class="live-grid">
+            <!-- Transcript Column -->
+            <div class="card transcript-panel">
+              <div class="panel-header">
+                <div class="meeting-title-row">
+                  <div class="wave" id="liveWave"><span></span><span></span><span></span><span></span><span></span></div>
+                  <div class="meeting-title">Продуктовый синк · MeetBot v1</div>
+                  <span class="badge badge-neutral mono" id="liveTimer">14:32</span>
+                </div>
+                <button class="btn btn-sm" onclick="simulateUtterance()" title="Добавить тестовую реплику">+ Реплика</button>
+              </div>
+
+              <div class="transcript-toolbar">
+                <input id="transcriptSearch" class="input" style="width: 210px; height: 27px; font-size: 12px;" placeholder="Поиск по транскрипту..." oninput="renderLiveTranscript()" />
+                <div class="speaker-filters" id="speakerFilters"></div>
+              </div>
+
+              <div class="transcript-feed" id="liveTranscriptFeed"></div>
+            </div>
+
+            <!-- Right Context Panel -->
+            <div class="context-col">
+              <!-- Voice Quick Say -->
+              <div class="card ctx-card voice-box" id="voiceControlCard">
+                <div class="ctx-title">
+                  <span>Сказать в звонок</span>
+                  <span class="badge badge-meet"><span class="dot"></span>Готов</span>
+                </div>
+                <div id="voiceActiveBody" style="display:flex; flex-direction:column; gap:8px;">
+                  <div class="say-row">
+                    <input id="sayInput" class="input" placeholder="Напишите фразу..." onkeydown="if(event.key==='Enter') sendVoiceSay()" />
+                    <button class="btn btn-primary" onclick="sendVoiceSay()">Сказать</button>
+                  </div>
+                </div>
+                <div id="voiceStandbyBody" style="display:none; font-size:12px; color:var(--text-muted);">
+                  Тихий режим: бот только слушает и ведёт транскрипт.
+                </div>
+              </div>
+
+              <!-- Captured Screen-Share Slides -->
+              <div class="card ctx-card">
+                <div class="ctx-title">
+                  <span>Слайды</span>
+                  <span class="badge badge-neutral mono">2</span>
+                </div>
+                <div id="liveSlidesList" style="display:flex; flex-direction:column; gap:9px;"></div>
+              </div>
+
+              <!-- Connected AI Agents (Minimal) -->
+              <div class="card ctx-card">
+                <div class="ctx-title">
+                  <span>AI-агенты</span>
+                  <button class="link-btn" onclick="openSettings()">Настроить →</button>
+                </div>
+                <div class="agent-row">
+                  <span class="dot"></span>
+                  <div class="agent-info">
+                    <div class="agent-name-row">
+                      <span class="agent-name">Hermes Agent</span>
+                      <span class="mono" style="font-size:11px; color:var(--text-muted);">читает</span>
+                    </div>
+                    <div class="agent-action" id="hermesLastAction">Транскрипт · 4с назад</div>
+                  </div>
+                </div>
+                <div class="agent-row">
+                  <span class="dot"></span>
+                  <div class="agent-info">
+                    <div class="agent-name-row">
+                      <span class="agent-name">Claude Desktop</span>
+                      <span class="mono" style="font-size:11px; color:var(--text-muted);">читает</span>
+                    </div>
+                    <div class="agent-action">Слайды · 18с назад</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== SCREEN 3: MEETINGS & AGENT AUDIT HISTORY ==================== -->
+        <section class="screen" id="screen-history">
+          <div class="history-layout">
+            <!-- Meetings Master List -->
+            <div class="card history-list-col">
+              <div class="history-filters">
+                <input id="historySearch" class="input" placeholder="Поиск созвонов и агентов..." oninput="renderHistoryList()" />
+                <div style="display:flex; gap:5px; flex-wrap:wrap;" id="historyPlatformFilters">
+                  <button class="chip active" data-pf="all" onclick="setHistoryPlatform('all')">Все</button>
+                  <button class="chip" data-pf="meet" onclick="setHistoryPlatform('meet')">Google Meet</button>
+                  <button class="chip" data-pf="telemost" onclick="setHistoryPlatform('telemost')">Телемост</button>
+                </div>
+                <div style="display:flex; gap:5px; flex-wrap:wrap;" id="historyAgentFilters">
+                  <button class="chip active" data-af="all" onclick="setHistoryAgent('all')">Все агенты</button>
+                  <button class="chip" data-af="Hermes Agent" onclick="setHistoryAgent('Hermes Agent')">Hermes</button>
+                  <button class="chip" data-af="Claude Desktop" onclick="setHistoryAgent('Claude Desktop')">Claude</button>
+                  <button class="chip" data-af="Cursor" onclick="setHistoryAgent('Cursor')">Cursor</button>
+                </div>
+              </div>
+              <div class="history-items" id="historyList"></div>
+            </div>
+
+            <!-- Meeting Detail + Agent Audit Trail -->
+            <div class="card history-detail-col" id="historyDetail"></div>
+          </div>
+        </section>
+
+      </main>
+    </div>
+  </div>
+
+  <!-- Hidden Settings & Setup Drawer (Progressive Disclosure) -->
+  <div class="drawer-backdrop" id="settingsDrawer" onclick="if(event.target===this) closeSettings()">
+    <aside class="drawer" role="dialog" aria-label="Настройки MeetBot">
+      <div class="drawer-head">
+        <div class="drawer-title">Настройки</div>
+        <button class="btn btn-sm" onclick="closeSettings()">Закрыть</button>
+      </div>
+      <div class="drawer-body">
+        <!-- 1. Платформы (вход в 1 клик) -->
+        <div class="drawer-section">
+          <div class="drawer-section-title">Платформы</div>
+          <div class="drawer-card">
+            <div class="drawer-row">
+              <div>
+                <div class="setting-label">Google Meet</div>
+                <div class="setting-hint">evgeny@company.io</div>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px;">
+                <span class="badge badge-meet">Подключён</span>
+                <button class="btn btn-sm" onclick="checkWizardItem('gmeet')">Обновить</button>
+              </div>
+            </div>
+            <div class="drawer-row">
+              <div>
+                <div class="setting-label">Яндекс Телемост</div>
+                <div class="setting-hint" id="detail-telemost">Требуется вход для корпоративных комнат</div>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px;">
+                <span class="badge badge-telemost" id="status-telemost">Не подключён</span>
+                <button class="btn btn-primary btn-sm" id="btn-telemost" onclick="authTelemost()">Войти</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. AI-агенты (MCP в 1 клик) -->
+        <div class="drawer-section">
+          <div class="drawer-section-title">AI-агенты (MCP)</div>
+          <div class="drawer-card">
+            <div class="tabs-bar" id="mcpClientTabs" style="margin:0; padding-bottom:6px;">
+              <button class="tab-btn active" data-client="hermes" onclick="selectMcpClient('hermes')">Hermes</button>
+              <button class="tab-btn" data-client="claude" onclick="selectMcpClient('claude')">Claude</button>
+              <button class="tab-btn" data-client="cursor" onclick="selectMcpClient('cursor')">Cursor</button>
+              <button class="tab-btn" data-client="windsurf" onclick="selectMcpClient('windsurf')">Windsurf</button>
+            </div>
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+              <span class="mono" id="mcpConfigPath" style="font-size:11.5px; color:var(--text-muted); overflow:hidden; text-overflow:ellipsis;">~/.hermes/mcp_servers.json</span>
+              <button class="btn btn-primary btn-sm" id="copyMcpBtn" onclick="copyMcpConfig()"><span id="copyMcpLabel">Скопировать конфиг</span></button>
+            </div>
+            <details class="json-details">
+              <summary>Показать JSON-конфиг</summary>
+              <div style="margin-top:8px;">
+                <div style="display:flex; justify-content:flex-end; margin-bottom:4px;"><span class="badge badge-neutral mono" id="mcpTransportTag">stdio + HTTP</span></div>
+                <pre class="code-box" id="mcpConfigCode"></pre>
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <!-- 3. Голос и тема -->
+        <div class="drawer-section">
+          <div class="drawer-section-title">Голос и оформление</div>
+          <div class="drawer-card">
+            <div class="drawer-row">
+              <div class="setting-label">Голос ассистента</div>
+              <select class="input" style="width:190px;">
+                <option selected>Мужской (TeraTTS ru_m5)</option>
+                <option>Нейтральный (Silero v5)</option>
+                <option>Естественный (Qwen3-TTS)</option>
+              </select>
+            </div>
+            <div class="drawer-row">
+              <div class="setting-label">Тема интерфейса</div>
+              <div class="segmented">
+                <button class="seg-btn active" id="themeCardDark" onclick="setTheme('dark')">Тёмная</button>
+                <button class="seg-btn" id="themeCardLight" onclick="setTheme('light')">Светлая</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. Расширенные настройки (спрятаны по умолчанию) -->
+        <details class="advanced-details" id="advancedSettings">
+          <summary class="advanced-summary">
+            <span>Расширенные настройки (STT, порты, экран)</span>
+            <svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+          </summary>
+          <div class="advanced-body">
+            <div class="setting-row" style="border-top:none;">
+              <div>
+                <div class="setting-label">Локальный стек</div>
+                <div class="setting-hint mono" id="detail-speech">GigaAM-v4 :8765 · TeraTTS :8774 · MCP :3737</div>
+              </div>
+              <button class="btn btn-sm" onclick="checkSpeechStack()">Проверить</button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Движок распознавания (STT)</div>
+                <div class="setting-hint">Локально или облако</div>
+              </div>
+              <select class="input" style="width:170px;">
+                <option selected>GigaAM-v4 (локально)</option>
+                <option>faster-whisper</option>
+                <option>OpenAI Whisper</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Streamable HTTP MCP</div>
+                <div class="setting-hint mono">127.0.0.1:3737/mcp</div>
+              </div>
+              <label class="switch"><input type="checkbox" checked onchange="showToast('HTTP транспорт обновлён')" /><span class="slider"></span></label>
+            </div>
+            <div class="setting-row">
+              <div style="flex:1; min-width:0;">
+                <div class="setting-label">Токен доступа (Bearer)</div>
+                <div style="display:flex; gap:6px; margin-top:5px;">
+                  <input id="mcpTokenInput" class="input mono" style="flex:1;" type="password" value="mb_live_9f82c1a4e7d04b6e31a9" readonly />
+                  <button class="btn btn-sm" onclick="toggleTokenVisibility()">Показать</button>
+                  <button class="btn btn-sm" onclick="copyToken()">Копировать</button>
+                </div>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Порог Barge-in (перебивание)</div>
+                <div class="setting-hint">Остановка голоса при речи участника</div>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px;">
+                <input type="range" min="1" max="120" value="15" oninput="document.getElementById('bargeVal').textContent = this.value + ' мс'" />
+                <span id="bargeVal" class="mono" style="font-size:12px; width:40px; text-align:right;">15 мс</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Поканальная запись WAV</div>
+                <div class="setting-hint">Отдельные дорожки по спикерам</div>
+              </div>
+              <label class="switch"><input type="checkbox" checked /><span class="slider"></span></label>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Захват слайдов (0 FPS в простое)</div>
+                <div class="setting-hint">Luma-Diff + 64-bit dHash дедупликация</div>
+              </div>
+              <label class="switch"><input type="checkbox" checked /><span class="slider"></span></label>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Автовыгрузка VRAM и трей</div>
+                <div class="setting-hint">Освобождает память через 15 мин простоя</div>
+              </div>
+              <label class="switch"><input type="checkbox" checked /><span class="slider"></span></label>
+            </div>
+          </div>
+        </details>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Slide Tier-2 Modal -->
+  <div class="modal-backdrop" id="slideModal" onclick="if(event.target===this) closeSlideModal()">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <div style="font-family:var(--font-display); font-weight:600; font-size:15px;" id="modalSlideTitle">Слайд</div>
+          <div class="mono" style="font-size:11.5px; color:var(--text-muted); margin-top:2px;" id="modalSlideMeta"></div>
+        </div>
+        <button class="btn btn-sm" onclick="closeSlideModal()">Закрыть</button>
+      </div>
+      <div class="modal-preview" id="modalSlideSvg"></div>
+      <div style="display:flex; flex-direction:column; gap:6px;">
+        <div style="font-size:11.5px; font-weight:600; color:var(--text-secondary); text-transform:uppercase;">Tier-1 Текстовая сводка (58 токенов)</div>
+        <div style="font-size:13px; color:var(--text-primary);" id="modalSlideSummary"></div>
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:8px;">
+        <button class="btn" onclick="showToast('Кадр скопирован как WebP (1920×1080)')">Скачать WebP</button>
+        <button class="btn btn-primary" onclick="showToast('Кадр отправлен в Tier-2 контекст Hermes Agent'); closeSlideModal();">Отправить агенту (Tier-2)</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script>
+    // ==================== INLINE VECTOR SLIDE MOCKUPS ====================
+    const SLIDE_SVGS = {
+      arch: `<svg viewBox="0 0 640 360" xmlns="http://www.w3.org/2000/svg">
+        <rect width="640" height="360" fill="#111214"/>
+        <rect x="24" y="22" width="592" height="316" rx="16" fill="#191A1E" stroke="#2D2F36"/>
+        <text x="46" y="58" fill="#F5F5F7" font-family="Segoe UI, sans-serif" font-size="18" font-weight="600">Архитектура MeetBot v1 · Core + Daemon + Universal MCP</text>
+        <text x="46" y="78" fill="#A1A3AA" font-family="Segoe UI, sans-serif" font-size="12">Единое ядро WebRTC без аудио-драйверов + аудит подключённых AI-агентов</text>
+        <rect x="46" y="106" width="165" height="96" rx="12" fill="#22242A" stroke="rgba(255,255,255,0.28)"/>
+        <text x="62" y="134" fill="#FFFFFF" font-family="Segoe UI, sans-serif" font-size="13" font-weight="600">meetbot-core</text>
+        <text x="62" y="154" fill="#C4C6CE" font-family="Consolas, monospace" font-size="10.5">WebRTC Audio Tap</text>
+        <text x="62" y="170" fill="#C4C6CE" font-family="Consolas, monospace" font-size="10.5">WebAudio micBus</text>
+        <text x="62" y="186" fill="#C4C6CE" font-family="Consolas, monospace" font-size="10.5">Luma-Diff + dHash</text>
+        <rect x="238" y="106" width="165" height="96" rx="12" fill="#1D211F" stroke="rgba(52,211,153,0.45)"/>
+        <text x="254" y="134" fill="#34D399" font-family="Segoe UI, sans-serif" font-size="13" font-weight="600">meetbot-daemon</text>
+        <text x="254" y="154" fill="#C4C6CE" font-family="Consolas, monospace" font-size="10.5">Rust axum + WS Bus</text>
+        <text x="254" y="170" fill="#C4C6CE" font-family="Consolas, monospace" font-size="10.5">GigaAM-v4 :8765</text>
+        <text x="254" y="186" fill="#C4C6CE" font-family="Consolas, monospace" font-size="10.5">TeraTTS v2 :8774</text>
+        <rect x="430" y="106" width="164" height="96" rx="12" fill="#22242A" stroke="rgba(255,255,255,0.22)"/>
+        <text x="446" y="134" fill="#F5F5F7" font-family="Segoe UI, sans-serif" font-size="13" font-weight="600">Universal MCP</text>
+        <text x="446" y="154" fill="#C4C6CE" font-family="Consolas, monospace" font-size="10.5">stdio + HTTP :3737</text>
+        <text x="446" y="170" fill="#C4C6CE" font-family="Consolas, monospace" font-size="10.5">Hermes / Claude</text>
+        <text x="446" y="186" fill="#C4C6CE" font-family="Consolas, monospace" font-size="10.5">Agent Audit Trail</text>
+        <path d="M211 154 L238 154 M403 154 L430 154" stroke="#6E717A" stroke-width="2"/>
+        <rect x="46" y="228" width="548" height="84" rx="12" fill="#131417" stroke="#2A2C33"/>
+        <text x="64" y="254" fill="#A1A3AA" font-family="Segoe UI, sans-serif" font-size="11.5" font-weight="600">АДАПТЕРЫ ПЛАТФОРМ</text>
+        <rect x="64" y="268" width="120" height="28" rx="8" fill="rgba(52,211,153,0.12)" stroke="rgba(52,211,153,0.45)"/><text x="82" y="286" fill="#34D399" font-family="Segoe UI" font-size="11.5">Google Meet ✓</text>
+        <rect x="198" y="268" width="136" height="28" rx="8" fill="rgba(234,179,8,0.12)" stroke="rgba(234,179,8,0.45)"/><text x="212" y="286" fill="#EAB308" font-family="Segoe UI" font-size="11.5">Яндекс Телемост ✓</text>
+        <rect x="348" y="268" width="104" height="28" rx="8" fill="#1E2025" stroke="#343740"/><text x="374" y="286" fill="#A1A3AA" font-family="Segoe UI" font-size="11.5">Zoom (v1.1)</text>
+        <rect x="466" y="268" width="110" height="28" rx="8" fill="#1E2025" stroke="#343740"/><text x="488" y="286" fill="#A1A3AA" font-family="Segoe UI" font-size="11.5">Teams (v1.2)</text>
+      </svg>`,
+      bench: `<svg viewBox="0 0 640 360" xmlns="http://www.w3.org/2000/svg">
+        <rect width="640" height="360" fill="#111214"/>
+        <rect x="24" y="22" width="592" height="316" rx="16" fill="#191A1E" stroke="#2D2F36"/>
+        <text x="46" y="58" fill="#F5F5F7" font-family="Segoe UI, sans-serif" font-size="18" font-weight="600">Бенчмарк латентности · Voice &amp; Screen Pipeline</text>
+        <text x="46" y="78" fill="#A1A3AA" font-family="Segoe UI, sans-serif" font-size="12">Замеры на Windows 11 (локальный Docker CUDA): P50 / P95</text>
+        <text x="46" y="122" fill="#D4D6DC" font-family="Segoe UI" font-size="12.5">GigaAM-v4 STT (чанк 1.5с)</text>
+        <rect x="240" y="108" width="140" height="18" rx="6" fill="#E4E5E9"/><text x="390" y="122" fill="#F5F5F7" font-family="Consolas" font-size="12">180 мс</text>
+        <text x="46" y="164" fill="#D4D6DC" font-family="Segoe UI" font-size="12.5">TeraTTS v2 ru_m5 (1-я фраза)</text>
+        <rect x="240" y="150" width="175" height="18" rx="6" fill="#34D399"/><text x="425" y="164" fill="#34D399" font-family="Consolas" font-size="12">220 мс</text>
+        <text x="46" y="206" fill="#D4D6DC" font-family="Segoe UI" font-size="12.5">Barge-in прерывание (WebAudio)</text>
+        <rect x="240" y="192" width="18" height="18" rx="6" fill="#A1A3AA"/><text x="268" y="206" fill="#D4D6DC" font-family="Consolas" font-size="12">1.2 мс</text>
+        <text x="46" y="248" fill="#D4D6DC" font-family="Segoe UI" font-size="12.5">Screen dHash + WebP q80</text>
+        <rect x="240" y="234" width="64" height="18" rx="6" fill="#EAB308"/><text x="314" y="248" fill="#EAB308" font-family="Consolas" font-size="12">42 мс · 142 КБ</text>
+        <rect x="46" y="282" width="548" height="36" rx="10" fill="#131417" stroke="#2A2C33"/>
+        <text x="64" y="305" fill="#A1A3AA" font-family="Consolas" font-size="11.5">Экономия контекста LLM: Tier-1 сводка = 55 токенов вместо ~1400 токенов/скриншот</text>
+      </svg>`,
+      roadmap: `<svg viewBox="0 0 640 360" xmlns="http://www.w3.org/2000/svg">
+        <rect width="640" height="360" fill="#111214"/>
+        <rect x="24" y="22" width="592" height="316" rx="16" fill="#191A1E" stroke="#2D2F36"/>
+        <text x="46" y="58" fill="#F5F5F7" font-family="Segoe UI, sans-serif" font-size="18" font-weight="600">Релизный план MeetBot · Open-Source MVP</text>
+        <rect x="46" y="90" width="260" height="216" rx="12" fill="#181D1B" stroke="rgba(52,211,153,0.45)"/>
+        <text x="64" y="120" fill="#34D399" font-family="Segoe UI" font-size="14" font-weight="600">Phase 1 — Public MVP</text>
+        <text x="64" y="152" fill="#E4E5E9" font-family="Segoe UI" font-size="12">• Поканальный STT + WAV</text>
+        <text x="64" y="178" fill="#E4E5E9" font-family="Segoe UI" font-size="12">• Умный Screen-Share (dHash)</text>
+        <text x="64" y="204" fill="#E4E5E9" font-family="Segoe UI" font-size="12">• Universal MCP + Agent Audit</text>
+        <text x="64" y="230" fill="#E4E5E9" font-family="Segoe UI" font-size="12">• Windows 1-Click Setup UI</text>
+        <text x="64" y="276" fill="#34D399" font-family="Consolas" font-size="11">Статус: в активной сборке</text>
+        <rect x="332" y="90" width="262" height="216" rx="12" fill="#202227" stroke="rgba(255,255,255,0.24)"/>
+        <text x="350" y="120" fill="#FFFFFF" font-family="Segoe UI" font-size="14" font-weight="600">Phase 2 — Live Voice AI</text>
+        <text x="350" y="152" fill="#E4E5E9" font-family="Segoe UI" font-size="12">• Driverless WebAudio micBus</text>
+        <text x="350" y="178" fill="#E4E5E9" font-family="Segoe UI" font-size="12">• TeraTTS v2 streaming + barge-in</text>
+        <text x="350" y="204" fill="#E4E5E9" font-family="Segoe UI" font-size="12">• Wake-word &amp; standby режим</text>
+        <text x="350" y="230" fill="#E4E5E9" font-family="Segoe UI" font-size="12">• Zoom / MS Teams адаптеры</text>
+        <text x="350" y="276" fill="#A1A3AA" font-family="Consolas" font-size="11">Прототип уже работает в core</text>
+      </svg>`
+    };
+
+    // ==================== STATE ====================
+    const state = {
+      theme: 'dark',
+      screen: 'live',
+      isLive: true,
+      botMode: 'voice', // 'secretary' | 'voice'
+      elapsedSeconds: 872, // 14:32
+      selectedSpeakerFilter: 'Все',
+      telemostAuthed: false,
+      selectedMcpClient: 'hermes',
+      historyPlatform: 'all',
+      historyAgent: 'all',
+      selectedMeetingId: 'm-101',
+      historySubTab: 'audit',
+      simIndex: 0
+    };
+
+    const liveSlides = [
+      {
+        id: 'f_014',
+        file: 'screens/f_014.webp',
+        time: '14:21',
+        speaker: 'Дмитрий',
+        title: 'Архитектура MeetBot + Universal MCP',
+        size: '142 КБ',
+        dhash: '0x8f3a9c12e4b07d11',
+        dedup: 'Уникален · dHash ✓',
+        summary: 'Схема из 3 модулей: meetbot-core (Python WebRTC + dHash), daemon (Rust axum + GigaAM/TeraTTS) и Universal MCP (:3737) с адаптерами Meet/Телемост.',
+        svgKey: 'arch'
+      },
+      {
+        id: 'f_012',
+        file: 'screens/f_012.webp',
+        time: '14:09',
+        speaker: 'Дмитрий',
+        title: 'Бенчмарк латентности STT / TTS / Barge-in',
+        size: '118 КБ',
+        dhash: '0x4b12e901a7c24f88',
+        dedup: 'Дедуп ×2 · dHash ↺',
+        summary: 'GigaAM-v4 180 мс, TeraTTS ru_m5 220 мс, прерывание barge-in 1.2 мс; Tier-1 сводка экономит ~96% токенов на слайдах.',
+        svgKey: 'bench'
+      }
+    ];
+
+    const liveTranscript = [
+      {
+        id: 1, speaker: 'Артём', role: 'PM', initials: 'АК', color: '#2B2D34', time: '14:16', channel: 'ch1',
+        text: 'Коллеги, главная цель MVP — чтобы человек на Windows поставил MeetBot, нажал две кнопки и подключил Hermes или Claude Desktop без возни с VB-Cable.'
+      },
+      {
+        id: 2, speaker: 'Дмитрий', role: 'Tech Lead', initials: 'ДС', color: '#383B44', time: '14:19', channel: 'ch2',
+        text: 'По WebRTC мы это уже закрыли: виртуальная шина WebAudio micBus работает прямо внутри Chromium. Сейчас пошарю схему разделения core, daemon и MCP.'
+      },
+      {
+        id: 'ev-1', type: 'screen', slideId: 'f_014', time: '14:21', speaker: 'Дмитрий',
+        text: 'Экран (Дмитрий): Архитектура MeetBot + Universal MCP → screens/f_014.webp (dHash ✓)'
+      },
+      {
+        id: 3, speaker: 'Мария', role: 'Product Design', initials: 'МВ', color: '#454852', time: '14:24', channel: 'ch3',
+        text: 'Отлично, тогда в Live Mission Control держим справа три компактных блока: активные AI-агенты, дедуплицированные слайды и управление голосом ru_m5.'
+      },
+      {
+        id: 4, speaker: 'MeetBot AI', role: 'TeraTTS v2 · ru_m5', initials: 'MB', color: '#18191D', time: '14:27', channel: 'micBus', isAi: true,
+        text: 'Зафиксировал решение по UI и сохранил слайд f_014. Hermes Agent уже забрал обновлённый транскрипт через MCP.'
+      },
+      {
+        id: 5, speaker: 'Артём', role: 'PM', initials: 'АК', color: '#2B2D34', time: '14:31', channel: 'ch1', speaking: true,
+        text: 'Супер! И обязательно выведем Agent Audit Trail в истории созвонов — чтобы было прозрачно видно, какой агент какие MCP-тулы вызывал.'
+      }
+    ];
+
+    const simulatedQueue = [
+      { speaker: 'Дмитрий', role: 'Tech Lead', initials: 'ДС', color: '#383B44', channel: 'ch2', text: 'Подтверждаю: в GigaAM-v4 на :8765 мы убрали поле language из multipart, распознавание русской речи стабильное и без провалов.' },
+      { speaker: 'Мария', role: 'Product Design', initials: 'МВ', color: '#454852', channel: 'ch3', text: 'Добавила мгновенное переключение тёмной и светлой графитовой темы прямо в titlebar и в настройках.' },
+      { speaker: 'Артём', role: 'PM', initials: 'АК', color: '#2B2D34', channel: 'ch1', text: 'Тогда финализируем прототип и переходим к сборке Tauri v2 + Rust daemon и Python WebRTC worker на этой неделе.' }
+    ];
+
+    const mcpConfigs = {
+      hermes: {
+        path: 'C:/Users/pc/AppData/Local/hermes/mcp_servers.json',
+        transport: 'stdio + Streamable HTTP',
+        code: `{
+  "mcpServers": {
+    "meetbot": {
+      "command": "meetbot-mcp",
+      "args": ["--transport", "stdio", "--client", "hermes-agent"],
+      "env": {
+        "MEETBOT_DAEMON_URL": "http://127.0.0.1:3737",
+        "MEETBOT_TOKEN": "mb_live_9f82c1a4e7d04b6e31a9"
+      }
+    }
+  }
+}`
+      },
+      claude: {
+        path: '%APPDATA%/Claude/claude_desktop_config.json',
+        transport: 'stdio (Claude Desktop)',
+        code: `{
+  "mcpServers": {
+    "meetbot": {
+      "command": "C:\\Program Files\\MeetBot\\meetbot-mcp.exe",
+      "args": ["--client", "claude-desktop", "--read-only"],
+      "env": {
+        "MEETBOT_DAEMON_URL": "http://127.0.0.1:3737"
+      }
+    }
+  }
+}`
+      },
+      cursor: {
+        path: '~/.cursor/mcp.json',
+        transport: 'Streamable HTTP :3737',
+        code: `{
+  "mcpServers": {
+    "meetbot": {
+      "url": "http://127.0.0.1:3737/mcp",
+      "headers": {
+        "Authorization": "Bearer mb_live_9f82c1a4e7d04b6e31a9",
+        "X-MCP-Client": "cursor-ide"
+      }
+    }
+  }
+}`
+      },
+      windsurf: {
+        path: '~/.codeium/windsurf/mcp_config.json',
+        transport: 'Streamable HTTP :3737',
+        code: `{
+  "mcpServers": {
+    "meetbot": {
+      "serverUrl": "http://127.0.0.1:3737/mcp",
+      "headers": {
+        "Authorization": "Bearer mb_live_9f82c1a4e7d04b6e31a9",
+        "X-MCP-Client": "windsurf"
+      }
+    }
+  }
+}`
+      }
+    };
+
+    const historyMeetings = [
+      {
+        id: 'm-101',
+        title: 'Архитектурный разбор: Universal MCP & Daemon',
+        platform: 'meet',
+        platformLabel: 'Google Meet',
+        date: 'Сегодня, 11:00',
+        duration: '42 мин',
+        speakers: 4,
+        agents: ['Hermes Agent', 'Claude Desktop'],
+        slides: [
+          { ...liveSlides[0] },
+          { ...liveSlides[1] }
+        ],
+        transcript: [
+          { speaker: 'Артём', time: '11:04', text: 'Проверяем, чтобы MCP-сервер отдавал ресурсы meeting://{id}/transcript и логировал каждого клиента.' },
+          { speaker: 'Дмитрий', time: '11:12', text: 'Да, добавили SQLite EventBus в daemon — каждый вызов meetbot_screens и meetbot_say пишется в Agent Audit Trail.' },
+          { speaker: 'MeetBot AI', time: '11:19', text: 'Сформировал черновик спецификации MCP-контракта и сохранил в artifacts/mcp-contract-v1.md.' }
+        ],
+        audit: [
+          { agent: 'Hermes Agent', transport: 'stdio', connected: '11:00:12', tool: 'meetbot_join(url="meet.google.com/abc-defg-hij", mode="voice")', latency: '640 мс', artifact: 'session_101/status.json' },
+          { agent: 'Hermes Agent', transport: 'stdio', connected: '11:14:05', tool: 'meetbot_transcript(meeting_id="m-101", since="11:00")', latency: '18 мс', artifact: 'mcp-contract-v1.md' },
+          { agent: 'Claude Desktop', transport: 'Streamable HTTP', connected: '11:16:40', tool: 'meetbot_screens(meeting_id="m-101", tier=1)', latency: '24 мс', artifact: 'slides-summary.md' },
+          { agent: 'Hermes Agent', transport: 'stdio', connected: '11:19:02', tool: 'meetbot_say(voice="ru_m5", text="Сформировал черновик...")', latency: '215 мс', artifact: 'tts_004.wav' }
+        ]
+      },
+      {
+        id: 'm-102',
+        title: 'Синк по Яндекс Телемост · Goloom SFU & CSRC',
+        platform: 'telemost',
+        platformLabel: 'Яндекс Телемост',
+        date: 'Вчера, 16:30',
+        duration: '28 мин',
+        speakers: 3,
+        agents: ['Hermes Agent', 'Cursor'],
+        slides: [
+          { id: 'f_008', file: 'screens/f_008.webp', time: '16:44', speaker: 'Евгений', title: 'Релизный план MeetBot · Open-Source MVP', size: '129 КБ', dhash: '0x9a21f0e8c3114b09', dedup: 'Уникален · dHash ✓', summary: 'Разбивка на Phase 1 (Public MVP: STT, Screen-Share, MCP, Win UI) и Phase 2 (Live Voice AI + Zoom/Teams).', svgKey: 'roadmap' }
+        ],
+        transcript: [
+          { speaker: 'Евгений', time: '16:33', text: 'В Телемосте разделение спикеров по CSRC + VAD прошло все 22 автотеста, включая WebRTC loopback.' },
+          { speaker: 'Дмитрий', time: '16:41', text: 'Cursor сейчас заберёт таймкоды и сразу обновит README с примерами подключения.' }
+        ],
+        audit: [
+          { agent: 'Hermes Agent', transport: 'stdio', connected: '16:30:04', tool: 'meetbot_transcript(meeting_id="m-102")', latency: '15 мс', artifact: 'telemost-notes.md' },
+          { agent: 'Cursor', transport: 'Streamable HTTP', connected: '16:42:11', tool: 'meetbot_screens(meeting_id="m-102", tier=2, frame="f_008")', latency: '62 мс', artifact: 'README-roadmap-patch.diff' }
+        ]
+      },
+      {
+        id: 'm-103',
+        title: 'Дизайн-ревью: Windows 11 Mica UI & Accessibility',
+        platform: 'meet',
+        platformLabel: 'Google Meet',
+        date: '9 дек, 15:00',
+        duration: '35 мин',
+        speakers: 3,
+        agents: ['Claude Desktop'],
+        slides: [{ ...liveSlides[0] }],
+        transcript: [
+          { speaker: 'Мария', time: '15:08', text: 'Ориентируемся на плотность Linear и чистоту Granola: минимум шума, контрастные статусы и мгновенная светлая тема.' }
+        ],
+        audit: [
+          { agent: 'Claude Desktop', transport: 'Streamable HTTP', connected: '15:05:22', tool: 'meetbot_transcript(meeting_id="m-103")', latency: '19 мс', artifact: 'design-tokens.json' }
+        ]
+      },
+      {
+        id: 'm-104',
+        title: 'Еженедельный статус команды · Q4',
+        platform: 'telemost',
+        platformLabel: 'Яндекс Телемост',
+        date: '7 дек, 10:00',
+        duration: '51 мин',
+        speakers: 6,
+        agents: ['Hermes Agent'],
+        slides: [{ ...liveSlides[1] }],
+        transcript: [
+          { speaker: 'Артём', time: '10:12', text: 'Фиксируем экшн-айтемы по релизу в GitHub и готовим 1-клик установщик для Windows.' }
+        ],
+        audit: [
+          { agent: 'Hermes Agent', transport: 'stdio', connected: '10:00:08', tool: 'meetbot_transcript(meeting_id="m-104")', latency: '21 мс', artifact: 'q4-action-items.md' }
+        ]
+      }
+    ];
+
+    // ==================== NAVIGATION, SETTINGS DRAWER & THEME ====================
+    document.querySelectorAll('.nav-item[data-screen]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.screen;
+        state.screen = target;
+        document.querySelectorAll('.nav-item[data-screen]').forEach(b => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('.screen').forEach(s => s.classList.toggle('active', s.id === 'screen-' + target));
+      });
+    });
+
+    function openSettings() {
+      document.getElementById('settingsDrawer').classList.add('open');
+    }
+    function closeSettings() {
+      document.getElementById('settingsDrawer').classList.remove('open');
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        closeSettings();
+        closeSlideModal();
+      }
+    });
+
+    function setTheme(theme) {
+      state.theme = theme;
+      document.documentElement.setAttribute('data-theme', theme);
+      document.getElementById('themeLabel').textContent = theme === 'dark' ? 'Светлая' : 'Тёмная';
+      document.getElementById('themeCardDark').classList.toggle('active', theme === 'dark');
+      document.getElementById('themeCardLight').classList.toggle('active', theme === 'light');
+      document.getElementById('themeIcon').innerHTML = theme === 'dark'
+        ? '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>'
+        : '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
+    }
+    document.getElementById('themeToggleBtn').addEventListener('click', () => {
+      setTheme(state.theme === 'dark' ? 'light' : 'dark');
+    });
+
+    // ==================== SCREEN 1: LIVE MISSION CONTROL ====================
+    const urlInput = document.getElementById('meetingUrlInput');
+    function detectPlatform() {
+      const val = urlInput.value.toLowerCase();
+      const badge = document.getElementById('platformBadge');
+      if (val.includes('telemost.yandex')) {
+        badge.className = 'badge badge-telemost';
+        badge.textContent = 'Яндекс Телемост';
+      } else if (val.includes('meet.google')) {
+        badge.className = 'badge badge-meet';
+        badge.textContent = 'Google Meet';
+      } else {
+        badge.className = 'badge badge-neutral';
+        badge.textContent = 'URL';
+      }
+      updateTitlebarLive();
+    }
+    urlInput.addEventListener('input', detectPlatform);
+
+    function setDemoUrl(type) {
+      urlInput.value = type === 'telemost'
+        ? 'https://telemost.yandex.ru/j/84920174563829'
+        : 'https://meet.google.com/kxv-mnpq-rty';
+      detectPlatform();
+      showToast(type === 'telemost' ? 'Определён Яндекс Телемост (Goloom SFU)' : 'Определён Google Meet (Join here too)');
+    }
+
+    function setBotMode(mode) {
+      state.botMode = mode;
+      document.getElementById('modeSecretaryBtn').classList.toggle('active', mode === 'secretary');
+      document.getElementById('modeVoiceBtn').classList.toggle('active', mode === 'voice');
+      const card = document.getElementById('voiceControlCard');
+      card.classList.toggle('standby', mode === 'secretary');
+      document.getElementById('voiceActiveBody').style.display = mode === 'voice' ? 'flex' : 'none';
+      document.getElementById('voiceStandbyBody').style.display = mode === 'secretary' ? 'block' : 'none';
+      showToast(mode === 'voice' ? 'Режим: Голосовой ассистент (TeraTTS ru_m5 + barge-in)' : 'Режим: Тихий секретарь (только запись и транскрипт)');
+    }
+
+    function toggleCallState() {
+      state.isLive = !state.isLive;
+      const btn = document.getElementById('callToggleBtn');
+      const label = document.getElementById('callToggleLabel');
+      const wave = document.getElementById('liveWave');
+      const navBadge = document.getElementById('navLiveBadge');
+      if (state.isLive) {
+        btn.className = 'btn btn-danger';
+        label.textContent = 'Остановить';
+        wave.classList.remove('paused');
+        navBadge.className = 'nav-badge live';
+        navBadge.textContent = 'LIVE';
+        showToast('Бот подключён к созвону (WebRTC Audio Tap активен)');
+      } else {
+        btn.className = 'btn btn-primary';
+        label.textContent = 'Подключить бота';
+        wave.classList.add('paused');
+        navBadge.className = 'nav-badge';
+        navBadge.textContent = 'IDLE';
+        showToast('Сессия остановлена · транскрипт и WAV сохранены');
+      }
+      updateTitlebarLive();
+    }
+
+    function formatTimer(sec) {
+      const m = String(Math.floor(sec / 60)).padStart(2, '0');
+      const s = String(sec % 60).padStart(2, '0');
+      return `${m}:${s}`;
+    }
+
+    function updateTitlebarLive() {
+      const pill = document.getElementById('titlebarLivePill');
+      const txt = document.getElementById('titlebarLiveText');
+      const isTelemost = urlInput.value.toLowerCase().includes('telemost.yandex');
+      const pf = isTelemost ? 'Яндекс Телемост' : 'Google Meet';
+      if (state.isLive) {
+        pill.classList.remove('idle');
+        txt.textContent = `В эфире · ${pf} · ${formatTimer(state.elapsedSeconds)}`;
+      } else {
+        pill.classList.add('idle');
+        txt.textContent = 'Ожидание подключения · MCP готов';
+      }
+      document.getElementById('liveTimer').textContent = formatTimer(state.elapsedSeconds);
+    }
+
+    setInterval(() => {
+      if (state.isLive) {
+        state.elapsedSeconds += 1;
+        updateTitlebarLive();
+      }
+    }, 1000);
+
+    function renderSpeakerFilters() {
+      const speakers = ['Все', ...new Set(liveTranscript.filter(x => !x.type).map(x => x.speaker))];
+      const wrap = document.getElementById('speakerFilters');
+      wrap.innerHTML = speakers.map(sp =>
+        `<button class="chip ${state.selectedSpeakerFilter === sp ? 'active' : ''}" onclick="setSpeakerFilter('${sp}')">${sp}</button>`
+      ).join('');
+    }
+
+    function setSpeakerFilter(sp) {
+      state.selectedSpeakerFilter = sp;
+      renderSpeakerFilters();
+      renderLiveTranscript();
+    }
+
+    function escapeHtml(str) {
+      return str.replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+
+    function highlightText(text, query) {
+      const safe = escapeHtml(text);
+      if (!query) return safe;
+      const qSafe = escapeHtml(query).toLowerCase();
+      const lower = safe.toLowerCase();
+      let out = '', idx = 0, pos;
+      while ((pos = lower.indexOf(qSafe, idx)) !== -1) {
+        out += safe.slice(idx, pos) + '<mark>' + safe.slice(pos, pos + qSafe.length) + '</mark>';
+        idx = pos + qSafe.length;
+      }
+      return out + safe.slice(idx);
+    }
+
+    function renderLiveTranscript() {
+      const q = document.getElementById('transcriptSearch').value.trim();
+      const feed = document.getElementById('liveTranscriptFeed');
+      const filtered = liveTranscript.filter(item => {
+        if (item.type === 'screen') return state.selectedSpeakerFilter === 'Все' && (!q || item.text.toLowerCase().includes(q.toLowerCase()));
+        const matchSpeaker = state.selectedSpeakerFilter === 'Все' || item.speaker === state.selectedSpeakerFilter;
+        const matchQuery = !q || item.text.toLowerCase().includes(q.toLowerCase()) || item.speaker.toLowerCase().includes(q.toLowerCase());
+        return matchSpeaker && matchQuery;
+      });
+
+      feed.innerHTML = filtered.map(item => {
+        if (item.type === 'screen') {
+          return `<div class="screen-event-inline" onclick="openSlideModalById('${item.slideId}')">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--cyan); flex-shrink:0;"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            <span style="flex:1;">${highlightText(item.text, q)}</span>
+            <span class="mono" style="font-size:11px; color:var(--text-muted);">${item.time}</span>
+          </div>`;
+        }
+        return `<div class="utterance ${item.speaking ? 'speaking' : ''} ${item.isAi ? 'ai-utterance' : ''}">
+          <div class="avatar" style="background:${item.color};">${item.initials}</div>
+          <div class="utt-body">
+            <div class="utt-meta">
+              <span class="utt-speaker">${escapeHtml(item.speaker)}</span>
+              ${item.isAi ? '<span class="badge badge-neutral" style="padding:0 6px; font-size:10px;">AI</span>' : ''}
+              ${item.speaking ? '<span class="badge badge-meet" style="padding:0 6px; font-size:10px;">Говорит</span>' : ''}
+              <span class="utt-time">${item.time}</span>
+            </div>
+            <div class="utt-text">${highlightText(item.text, q)}</div>
+          </div>
+        </div>`;
+      }).join('') || '<div style="padding:24px; text-align:center; color:var(--text-muted);">Реплики по фильтру не найдены</div>';
+    }
+
+    function simulateUtterance() {
+      liveTranscript.forEach(u => { if (u.speaking) u.speaking = false; });
+      const next = simulatedQueue[state.simIndex % simulatedQueue.length];
+      state.simIndex += 1;
+      liveTranscript.push({
+        id: Date.now(),
+        ...next,
+        time: formatTimer(state.elapsedSeconds),
+        speaking: true
+      });
+      renderSpeakerFilters();
+      renderLiveTranscript();
+      const feed = document.getElementById('liveTranscriptFeed');
+      feed.scrollTop = feed.scrollHeight;
+      document.getElementById('hermesLastAction').textContent = 'meetbot_transcript · только что · новая реплика';
+    }
+
+    function sendVoiceSay() {
+      const inp = document.getElementById('sayInput');
+      const text = inp.value.trim();
+      if (!text) return;
+      liveTranscript.forEach(u => { if (u.speaking) u.speaking = false; });
+      liveTranscript.push({
+        id: Date.now(),
+        speaker: 'MeetBot AI',
+        role: 'TeraTTS v2 · ru_m5',
+        initials: 'MB',
+        color: '#18191D',
+        time: formatTimer(state.elapsedSeconds),
+        channel: 'micBus',
+        isAi: true,
+        speaking: true,
+        text
+      });
+      inp.value = '';
+      renderSpeakerFilters();
+      renderLiveTranscript();
+      const feed = document.getElementById('liveTranscriptFeed');
+      feed.scrollTop = feed.scrollHeight;
+      document.getElementById('hermesLastAction').textContent = 'meetbot_say(ru_m5) · только что · озвучено в звонок';
+      showToast('Озвучено в звонок через TeraTTS v2 (ru_m5)');
+    }
+
+    function renderLiveSlides() {
+      const wrap = document.getElementById('liveSlidesList');
+      wrap.innerHTML = liveSlides.map(sl => `
+        <div class="slide-card" onclick="openSlideModalById('${sl.id}')">
+          <div class="slide-thumb">
+            ${SLIDE_SVGS[sl.svgKey]}
+          </div>
+          <div class="slide-body">
+            <div class="slide-meta">
+              <span style="font-weight:500; color:var(--text-primary);">${sl.speaker}</span>
+              <span class="mono">${sl.time}</span>
+            </div>
+            <div class="slide-summary">${sl.summary}</div>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    function openSlideModalById(slideId) {
+      const allSlides = [...liveSlides, ...historyMeetings.flatMap(m => m.slides)];
+      const sl = allSlides.find(s => s.id === slideId) || liveSlides[0];
+      document.getElementById('modalSlideTitle').textContent = sl.title;
+      document.getElementById('modalSlideMeta').textContent = `${sl.file} · 1920×1080 WebP q80 · ${sl.size} · dHash ${sl.dhash}`;
+      document.getElementById('modalSlideSvg').innerHTML = SLIDE_SVGS[sl.svgKey];
+      document.getElementById('modalSlideSummary').textContent = sl.summary;
+      document.getElementById('slideModal').classList.add('open');
+    }
+    function closeSlideModal() {
+      document.getElementById('slideModal').classList.remove('open');
+    }
+
+    // ==================== SETTINGS DRAWER HELPERS ====================
+    function updateWizardProgress() {
+      const dot = document.getElementById('sidebarReadyDot');
+      const txt = document.getElementById('sidebarReadyText');
+      if (!dot || !txt) return;
+      if (state.telemostAuthed) {
+        dot.style.background = 'var(--green)';
+        txt.textContent = 'Всё готово';
+      } else {
+        dot.style.background = 'var(--amber)';
+        txt.textContent = '1 вход не выполнен';
+      }
+    }
+
+    function authTelemost() {
+      const st = document.getElementById('status-telemost');
+      st.className = 'badge badge-neutral';
+      st.textContent = 'Вход...';
+      setTimeout(() => {
+        state.telemostAuthed = true;
+        st.className = 'badge badge-meet';
+        st.textContent = 'Подключён';
+        document.getElementById('detail-telemost').textContent = 'Сессия сохранена локально';
+        const btn = document.getElementById('btn-telemost');
+        btn.className = 'btn btn-sm';
+        btn.textContent = 'Обновить';
+        updateWizardProgress();
+        showToast('Яндекс Телемост подключён');
+      }, 450);
+    }
+
+    function checkSpeechStack() {
+      const det = document.getElementById('detail-speech');
+      if (det) det.textContent = 'Проверка...';
+      setTimeout(() => {
+        if (det) det.textContent = 'GigaAM-v4 12 мс · TeraTTS 17 мс · MCP OK';
+        showToast('Локальный стек готов к работе');
+      }, 350);
+    }
+
+    function checkWizardItem(key) {
+      showToast(key === 'webrtc' ? 'Chromium CDP + WebAudio micBus: драйверы не требуются ✓' : 'Сессия Google Meet активна (Join here too ✓)');
+    }
+
+    function runFullStackCheck() {
+      checkSpeechStack();
+      if (!state.telemostAuthed) authTelemost();
+      else showToast('Все 5 компонентов стека MeetBot готовы к работе ✓');
+    }
+
+    function selectMcpClient(client) {
+      state.selectedMcpClient = client;
+      document.querySelectorAll('#mcpClientTabs .tab-btn').forEach(b => b.classList.toggle('active', b.dataset.client === client));
+      const cfg = mcpConfigs[client];
+      document.getElementById('mcpConfigPath').textContent = cfg.path;
+      document.getElementById('mcpTransportTag').textContent = cfg.transport;
+      document.getElementById('mcpConfigCode').textContent = cfg.code;
+    }
+
+    function copyMcpConfig() {
+      const text = mcpConfigs[state.selectedMcpClient].code;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => {});
+      }
+      const lbl = document.getElementById('copyMcpLabel');
+      lbl.textContent = 'Скопировано ✓';
+      showToast('MCP-конфиг скопирован в буфер обмена');
+      setTimeout(() => { lbl.textContent = 'Copy MCP Config'; }, 1800);
+    }
+
+    // ==================== SCREEN 3: HISTORY & AGENT AUDIT ====================
+    function setHistoryPlatform(pf) {
+      state.historyPlatform = pf;
+      document.querySelectorAll('#historyPlatformFilters .chip').forEach(c => c.classList.toggle('active', c.dataset.pf === pf));
+      renderHistoryList();
+    }
+    function setHistoryAgent(ag) {
+      state.historyAgent = ag;
+      document.querySelectorAll('#historyAgentFilters .chip').forEach(c => c.classList.toggle('active', c.dataset.af === ag));
+      renderHistoryList();
+    }
+
+    function renderHistoryList() {
+      const q = document.getElementById('historySearch').value.trim().toLowerCase();
+      const items = historyMeetings.filter(m => {
+        const okPf = state.historyPlatform === 'all' || m.platform === state.historyPlatform;
+        const okAg = state.historyAgent === 'all' || m.agents.includes(state.historyAgent);
+        const okQ = !q || m.title.toLowerCase().includes(q) || m.agents.some(a => a.toLowerCase().includes(q));
+        return okPf && okAg && okQ;
+      });
+      if (items.length && !items.some(i => i.id === state.selectedMeetingId)) {
+        state.selectedMeetingId = items[0].id;
+      }
+      const wrap = document.getElementById('historyList');
+      wrap.innerHTML = items.map(m => `
+        <div class="meeting-row ${m.id === state.selectedMeetingId ? 'active' : ''}" onclick="selectHistoryMeeting('${m.id}')">
+          <div class="meeting-row-top">
+            <div class="meeting-row-title">${m.title}</div>
+            <span class="badge ${m.platform === 'meet' ? 'badge-meet' : 'badge-telemost'}" style="font-size:10px;">${m.platform === 'meet' ? 'Meet' : 'Телемост'}</span>
+          </div>
+          <div class="meeting-row-meta">
+            <span class="mono">${m.date}</span>
+            <span>· ${m.duration}</span>
+            <span>· ${m.slides.length} сл.</span>
+          </div>
+          <div style="display:flex; gap:5px; flex-wrap:wrap;">
+            ${m.agents.map(a => `<span class="badge badge-accent" style="font-size:10px; padding:1px 6px;">${a}</span>`).join('')}
+          </div>
+        </div>
+      `).join('') || '<div style="padding:20px; text-align:center; color:var(--text-muted);">Созвоны не найдены</div>';
+      renderHistoryDetail();
+    }
+
+    function selectHistoryMeeting(id) {
+      state.selectedMeetingId = id;
+      renderHistoryList();
+    }
+
+    function setHistorySubTab(tab) {
+      state.historySubTab = tab;
+      renderHistoryDetail();
+    }
+
+    function renderHistoryDetail() {
+      const m = historyMeetings.find(x => x.id === state.selectedMeetingId) || historyMeetings[0];
+      const el = document.getElementById('historyDetail');
+      let bodyHtml = '';
+      if (state.historySubTab === 'audit') {
+        bodyHtml = `<div class="audit-timeline">` + m.audit.map(a => `
+          <div class="audit-item">
+            <div class="audit-head">
+              <div style="display:flex; align-items:center; gap:8px;">
+                <span class="badge badge-accent">${a.agent}</span>
+                <span class="badge badge-neutral mono">${a.transport}</span>
+              </div>
+              <span class="mono" style="font-size:11.5px; color:var(--text-muted);">${a.connected} · ${a.latency}</span>
+            </div>
+            <div class="audit-tool-call">${a.tool}</div>
+            <div style="display:flex; align-items:center; justify-content:space-between; font-size:11.5px; color:var(--text-secondary);">
+              <span>Созданный артефакт: <span class="mono" style="color:var(--text-primary);">${a.artifact}</span></span>
+              <span class="badge badge-meet" style="font-size:10px;">Выполнено ✓</span>
+            </div>
+          </div>
+        `).join('') + `</div>`;
+      } else if (state.historySubTab === 'transcript') {
+        bodyHtml = `<div style="display:flex; flex-direction:column; gap:9px;">` + m.transcript.map(t => `
+          <div class="utterance">
+            <div class="utt-body">
+              <div class="utt-meta"><span class="utt-speaker">${t.speaker}</span><span class="utt-time">${t.time}</span></div>
+              <div class="utt-text">${t.text}</div>
+            </div>
+          </div>
+        `).join('') + `</div>`;
+      } else {
+        bodyHtml = `<div class="slides-grid-2">` + m.slides.map(sl => `
+          <div class="slide-card" onclick="openSlideModalById('${sl.id}')">
+            <div class="slide-thumb">${SLIDE_SVGS[sl.svgKey]}<span class="slide-overlay-tag">${sl.id}.webp</span></div>
+            <div class="slide-body">
+              <div class="slide-meta"><span class="badge badge-meet" style="font-size:10px;">${sl.dedup}</span><span class="mono">${sl.time}</span></div>
+              <div class="slide-summary">${sl.summary}</div>
+            </div>
+          </div>
+        `).join('') + `</div>`;
+      }
+
+      el.innerHTML = `
+        <div class="detail-header">
+          <div class="detail-top-row">
+            <div>
+              <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px;">
+                <span class="badge ${m.platform === 'meet' ? 'badge-meet' : 'badge-telemost'}">${m.platformLabel}</span>
+                <span class="mono" style="font-size:11.5px; color:var(--text-muted);">${m.date} · ${m.duration} · ${m.speakers} спикеров</span>
+              </div>
+              <div style="font-family:var(--font-display); font-weight:650; font-size:16.5px;">${m.title}</div>
+            </div>
+            <div style="display:flex; gap:7px;">
+              <button class="btn btn-sm" onclick="showToast('Экспортирован transcript.md для «${m.title}»')">Экспорт Markdown</button>
+              <button class="btn btn-sm" onclick="showToast('Экспортирован архив participants/*.wav')">Экспорт WAV</button>
+            </div>
+          </div>
+          <div class="tabs-bar" style="margin:0; padding-bottom:0; border-bottom:none;">
+            <button class="tab-btn ${state.historySubTab === 'audit' ? 'active' : ''}" onclick="setHistorySubTab('audit')">Agent Audit Trail (${m.audit.length})</button>
+            <button class="tab-btn ${state.historySubTab === 'transcript' ? 'active' : ''}" onclick="setHistorySubTab('transcript')">Транскрипт (${m.transcript.length})</button>
+            <button class="tab-btn ${state.historySubTab === 'slides' ? 'active' : ''}" onclick="setHistorySubTab('slides')">Слайды (${m.slides.length})</button>
+          </div>
+        </div>
+        <div class="detail-content">${bodyHtml}</div>
+      `;
+    }
+
+    // ==================== SCREEN 4: SETTINGS HELPERS ====================
+    function toggleTokenVisibility() {
+      const inp = document.getElementById('mcpTokenInput');
+      inp.type = inp.type === 'password' ? 'text' : 'password';
+    }
+    function copyToken() {
+      const val = document.getElementById('mcpTokenInput').value;
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(val).catch(() => {});
+      showToast('Токен доступа MCP скопирован');
+    }
+
+    // ==================== TOAST ====================
+    function showToast(msg) {
+      const c = document.getElementById('toastContainer');
+      const t = document.createElement('div');
+      t.className = 'toast';
+      t.innerHTML = `<span class="dot"></span><span>${escapeHtml(msg)}</span>`;
+      c.appendChild(t);
+      setTimeout(() => { t.remove(); }, 2800);
+    }
+
+    // ==================== INIT ====================
+    detectPlatform();
+    renderSpeakerFilters();
+    renderLiveTranscript();
+    renderLiveSlides();
+    selectMcpClient('hermes');
+    renderHistoryList();
+    updateWizardProgress();
+  </script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+[package]
+name = "callega-protocol"
+description = "Callega shared serde DTOs: Bot Farm profiles & CE sandbox policy, meetings, JSONL IPC contract with the Python WebRTC worker, EventBus envelopes, proactive summaries and 1-click/manual STT/TTS/LLM service config."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
