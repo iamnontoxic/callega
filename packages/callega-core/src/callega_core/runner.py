@@ -517,6 +517,15 @@ class BotSessionRunner:
 
         self._pw = await async_playwright().start()
         auth_dir = Path(self.config.auth_profile_dir) if self.config.auth_profile_dir else None
+        effective_use_saved_auth = bool(self.config.use_saved_auth)
+        if auth_dir is None and getattr(self.adapter, "platform_id", None) == "google_meet":
+            try:
+                cand_auth = Path(sys.executable).resolve().parents[2] / "auth" / "google_meet_profile"
+                if cand_auth.is_dir() and any(cand_auth.iterdir()):
+                    auth_dir = cand_auth
+                    effective_use_saved_auth = True
+            except Exception:
+                pass
         launch_opts = self.adapter.browser_launch_options(headed=self.config.headed, auth_profile_dir=auth_dir)
         user_data_dir = launch_opts.pop("user_data_dir", None)
         if user_data_dir:
@@ -525,7 +534,7 @@ class BotSessionRunner:
         else:
             self._browser = await self._pw.chromium.launch(**launch_opts)
             ctx_kw: dict[str, Any] = {}
-            if self.config.use_saved_auth and self.config.storage_state_path and Path(self.config.storage_state_path).is_file():
+            if effective_use_saved_auth and self.config.storage_state_path and Path(self.config.storage_state_path).is_file():
                 ctx_kw["storage_state"] = self.config.storage_state_path
             self._context = await self._browser.new_context(**ctx_kw)
             self._page = await self._context.new_page()
@@ -540,7 +549,7 @@ class BotSessionRunner:
         join_res = await self.adapter.pre_join_and_admit(
             self._page,
             guest_name=self.config.guest_name,
-            use_saved_auth=self.config.use_saved_auth,
+            use_saved_auth=effective_use_saved_auth,
         )
         self.status.lobby_waiting = bool(join_res.get("lobbyWaiting"))
         self.status.in_call = bool(join_res.get("joined"))

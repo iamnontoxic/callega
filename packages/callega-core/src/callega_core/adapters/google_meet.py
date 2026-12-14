@@ -149,6 +149,8 @@ class GoogleMeetAdapter(PlatformAdapter):
     def browser_launch_options(self, *, headed: bool, auth_profile_dir: Optional[Path] = None) -> dict[str, Any]:
         exe = resolve_browser_executable(prefer_system_chrome=True)
         args = build_webrtc_chrome_args(headed=headed, offscreen=not headed)
+        if not any(a.startswith("--lang=") for a in args):
+            args = [*args, "--lang=en-US"]
         opts: dict[str, Any] = {
             "headless": False,
             "args": args,
@@ -177,7 +179,7 @@ class GoogleMeetAdapter(PlatformAdapter):
         return getattr(page, "main_frame", page)
 
     async def _mute_prejoin_av(self, page: Any) -> None:
-        for pat in (r"Turn off camera", r"Turn off microphone"):
+        for pat in (r"Turn off camera|Выключить камеру", r"Turn off microphone|Выключить микрофон"):
             try:
                 btn = await _first_visible(page.get_by_role("button", name=re.compile(pat, re.IGNORECASE)))
                 if btn is not None:
@@ -212,7 +214,7 @@ class GoogleMeetAdapter(PlatformAdapter):
             if not guest_continued and not use_saved_auth:
                 try:
                     cont = await _first_visible(
-                        page.get_by_role("button", name=re.compile(r"Continue as guest", re.IGNORECASE))
+                        page.get_by_role("button", name=re.compile(r"Continue as guest|Продолжить как гость", re.IGNORECASE))
                     )
                     if cont is not None:
                         await _maybe_await(cont.click(timeout=2500))
@@ -222,7 +224,12 @@ class GoogleMeetAdapter(PlatformAdapter):
                     pass
 
             # Fill guest name input when visible
-            for sel in ('input[aria-label*="Your name" i]', 'input[aria-label*="name" i]'):
+            for sel in (
+                'input[aria-label*="Your name" i]',
+                'input[aria-label*="Ваше имя" i]',
+                'input[aria-label*="имя" i]',
+                'input[aria-label*="name" i]',
+            ):
                 try:
                     box = await _first_visible(page.locator(sel))
                     if box is not None:
@@ -253,9 +260,12 @@ class GoogleMeetAdapter(PlatformAdapter):
                         await _maybe_await(join_here.click(timeout=3000))
                         return {"joined": True, "action": "other_ways_join_here_too", "lobbyWaiting": False}
 
-            for label in ("Join now", "Ask to join"):
+            for label, pat in (
+                ("Join now", r"Join now|Присоединиться сейчас"),
+                ("Ask to join", r"Ask to join|Попросить присоединиться|Отправить запрос"),
+            ):
                 try:
-                    btn = await _first_visible(page.get_by_role("button", name=label, exact=False))
+                    btn = await _first_visible(page.get_by_role("button", name=re.compile(pat, re.IGNORECASE)))
                     if btn is not None:
                         await self._mute_prejoin_av(page)
                         await _maybe_await(btn.click(timeout=2500))
@@ -278,14 +288,27 @@ class GoogleMeetAdapter(PlatformAdapter):
         call_ended = False
         error_reason: Optional[str] = None
         try:
-            leave_btn = await _first_visible(page.locator('button[aria-label*="Leave call" i]'))
+            leave_btn = await _first_visible(
+                page.locator('button[aria-label*="Leave call" i], button[aria-label*="Покинуть" i], button[aria-label*="Завершить" i]')
+            )
             in_call = leave_btn is not None
             if not in_call:
-                lobby_el = await _first_visible(page.get_by_text(re.compile(r"Asking to be let in|Waiting for", re.IGNORECASE)))
+                lobby_el = await _first_visible(
+                    page.get_by_text(re.compile(r"Asking to be let in|Waiting for|Запрос отправлен|Ожидание", re.IGNORECASE))
+                )
                 lobby = lobby_el is not None
-            turn_off = await _first_visible(page.locator('button[aria-label*="Turn off microphone" i]'))
+            turn_off = await _first_visible(
+                page.locator('button[aria-label*="Turn off microphone" i], button[aria-label*="Выключить микрофон" i]')
+            )
             mic_muted = turn_off is None
-            ended_el = await _first_visible(page.get_by_text(re.compile(r"You left the meeting|Return to home screen|You can't join this video call", re.IGNORECASE)))
+            ended_el = await _first_visible(
+                page.get_by_text(
+                    re.compile(
+                        r"You left the meeting|Return to home screen|You can't join this video call|Вы покинули встречу|Вернуться на главный экран|Не удается присоединиться",
+                        re.IGNORECASE,
+                    )
+                )
+            )
             if ended_el is not None:
                 call_ended = True
         except Exception as exc:
@@ -311,7 +334,9 @@ class GoogleMeetAdapter(PlatformAdapter):
 
     async def leave_call(self, page: Any) -> None:
         try:
-            btn = await _first_visible(page.locator('button[aria-label*="Leave call" i]'))
+            btn = await _first_visible(
+                page.locator('button[aria-label*="Leave call" i], button[aria-label*="Покинуть" i], button[aria-label*="Завершить" i]')
+            )
             if btn is not None:
                 await _maybe_await(btn.click(timeout=2500))
         except Exception:
