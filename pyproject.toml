@@ -1,6 +1,6 @@
 [project]
 name = "callega-workspace"
-version = "0.1.0"
+version = "0.2.0"
 description = "Callega — Open-Source AI Meeting Colleague (Python WebRTC Worker workspace)"
 readme = "README.md"
 license = { text = "MIT" }

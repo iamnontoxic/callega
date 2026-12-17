@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "callega-core"
-version = "0.1.0"
+version = "0.2.0"
 description = "Callega Python WebRTC Worker Core: per-speaker audio, screen capture, voice dialogue with barge-in, CE sandbox, proactive summaries, and JSONL IPC."
 license = { text = "MIT" }
 authors = [{ name = "Callega Contributors" }]

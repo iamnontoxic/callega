@@ -2,7 +2,7 @@
 
 [package]
 name = "callega-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "Callega Desktop — Tauri v2 shell for Bot Farm, Live Workspace & CE Sandbox"
 authors = ["Callega contributors"]
 license = "MIT"
