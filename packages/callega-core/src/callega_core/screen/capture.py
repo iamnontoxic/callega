@@ -93,9 +93,19 @@ def build_screen_capture_js(
 
   function isSelfVideo(v) {{
     try {{
+      const st = window.__callegaWebrtcState;
+      const so = v && v.srcObject;
+      if (so && typeof so.getVideoTracks === 'function') {{
+        for (const vt of so.getVideoTracks()) {{
+          if (!vt) continue;
+          if (vt._callegaVirtualAvatar) return true;
+          if (st && st.localTrackIds && st.localTrackIds.has(vt.id)) return true;
+          if (String(vt.label || '').toLowerCase().includes('callega virtual camera')) return true;
+        }}
+      }}
       if (v.closest('[class*="selfView" i], [data-self-name], [data-testid*="self" i]')) return true;
       const aria = (v.getAttribute('aria-label') || '').toLowerCase();
-      if (/\b(?:you|вы|my camera|моя камера)\b/.test(aria)) return true;
+      if (/\b(?:you|вы|my camera|моя камера)\b/.test(aria) || aria.includes('my camera') || aria.includes('моя камера')) return true;
     }} catch (_e) {{}}
     return false;
   }}

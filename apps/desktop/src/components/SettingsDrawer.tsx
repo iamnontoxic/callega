@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Copy,
   Download,
   Eye,
@@ -10,20 +12,26 @@ import {
   FolderOpen,
   Keyboard,
   Layers,
+  Lock,
+  Mic,
   Pencil,
   Play,
   QrCode,
   RefreshCw,
   Save,
   Settings,
+  ShieldCheck,
   Smartphone,
   Sparkles,
+  Terminal,
   Trash2,
   Unlink,
   X,
 } from 'lucide-react';
 import { callegaClient } from '../api/client';
 import type {
+  AgentAuditEntry,
+  AuditResultStatus,
   BotProfileItem,
   ConnectionMode,
   DictationConfigureRequest,
@@ -33,6 +41,7 @@ import type {
   HermesStatusResponse,
   InstallProvisionStatus,
   IslandState,
+  McpSnippetsResponse,
   RemotePairingResponse,
   ServiceConfig,
   ServiceHealthStatus,
@@ -51,13 +60,15 @@ import {
   listenIslandState,
   openDataDir,
 } from '../api/tauriBridge';
-import { DEMO_STT_MODELS_CATALOG } from '../data/demoData';
+import { DEMO_AUDIT, DEMO_STT_MODELS_CATALOG } from '../data/demoData';
 import { captureShortcutFromKeyboardEvent } from '../utils/dictationHotkeys';
 import { encodeQrMatrix, qrMatrixToSvgPath } from '../utils/qrSvg';
+import { useFocusTrap } from '../utils/useFocusTrap';
+import { hermesBindingStatusVisual } from '../utils/voicePresets';
 
 export type SettingsTabId = 'speech' | 'dictation' | 'remote' | 'system';
 
-interface SettingsDrawerProps {
+export interface SettingsDrawerProps {
   open: boolean;
   initialTab?: SettingsTabId;
   onClose: () => void;
@@ -70,6 +81,7 @@ interface SettingsDrawerProps {
   profiles: BotProfileItem[];
   connectionMode: ConnectionMode;
   isOfflineDemo: boolean;
+  demoPreviewActive?: boolean;
   daemonUrl: string;
   dictation: DictationSnapshot;
   dictationPrereqs: DictationPrereqsReport | null;
@@ -87,6 +99,8 @@ interface SettingsDrawerProps {
   onCreateRemotePairing: () => Promise<RemotePairingResponse>;
   onReconnect: () => void;
   onOpenProfiles?: () => void;
+  onLoadMcpSnippets?: () => Promise<McpSnippetsResponse>;
+  onListAudit?: () => Promise<AgentAuditEntry[]>;
 }
 
 const LLM_BRIEFING_PRESETS: Array<{
@@ -190,6 +204,53 @@ function modelFootnote(model: SttModelDescriptor): string {
   return model.runtime;
 }
 
+function isLoopbackUrl(url?: string | null): boolean {
+  const trimmed = (url ?? '').trim();
+  if (!trimmed) return true;
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return /127\.0\.0\.1|localhost|::1/i.test(trimmed);
+  }
+}
+
+function extractEndpointHost(url?: string | null): string | null {
+  const trimmed = (url ?? '').trim();
+  if (!trimmed) return null;
+  try {
+    return new URL(trimmed).host;
+  } catch {
+    return trimmed.slice(0, 36);
+  }
+}
+
+function formatAuditTime(iso: string): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  try {
+    return new Date(ts).toLocaleString('ru-RU', {
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function auditDotColor(status: AuditResultStatus): string {
+  switch (status) {
+    case 'ok':
+      return 'var(--status-live-dot)';
+    case 'error':
+      return 'var(--status-danger-dot)';
+    default:
+      return 'var(--status-warn-dot)';
+  }
+}
+
 function MetricBars({ value }: { value: number }) {
   return (
     <span className="v3-metric-bars" aria-label={`${value} из 5`}>
@@ -197,14 +258,6 @@ function MetricBars({ value }: { value: number }) {
         <i key={n} data-filled={n <= value ? 'true' : 'false'} />
       ))}
     </span>
-  );
-}
-
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  const selector =
-    'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
-  return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
-    (el) => el.offsetParent !== null,
   );
 }
 
@@ -221,15 +274,16 @@ export function SettingsDrawer({
   profiles: _profiles,
   connectionMode,
   isOfflineDemo,
+  demoPreviewActive = false,
   daemonUrl,
   dictation,
-  dictationPrereqs: _dictationPrereqs,
+  dictationPrereqs,
   chimesEnabled,
   onSetChimesEnabled,
   onConfigureDictation,
   onTryDictation,
   onCheckDictationPrereqs,
-  onOpenMicSettings: _onOpenMicSettings,
+  onOpenMicSettings,
   onSaveServiceConfig,
   onRefreshHermesStatus,
   onRevokeHermesBinding,
@@ -238,21 +292,30 @@ export function SettingsDrawer({
   onCreateRemotePairing,
   onReconnect,
   onOpenProfiles: _onOpenProfiles,
+  onLoadMcpSnippets,
+  onListAudit,
 }: SettingsDrawerProps) {
   void _profiles;
-  void _dictationPrereqs;
-  void _onOpenMicSettings;
   void _onOpenProfiles;
 
+  const isDemoMode = Boolean(demoPreviewActive || isOfflineDemo);
+  const isDisconnectedLive = connectionMode !== 'connected' && !isDemoMode;
+
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const hotkeyBoxRef = useRef<HTMLDivElement | null>(null);
+  const tabButtonRefs = useRef<Partial<Record<SettingsTabId, HTMLButtonElement | null>>>({});
 
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab ?? 'speech');
   const [draft, setDraft] = useState<ServiceConfig>(serviceConfig);
+  const [externalConfigChanged, setExternalConfigChanged] = useState(false);
+  const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [devToolsOpen, setDevToolsOpen] = useState(false);
+  const [devSubTab, setDevSubTab] = useState<'mcp' | 'audit'>('mcp');
   const [showLlmApiKey, setShowLlmApiKey] = useState(false);
+  const [showSttApiKey, setShowSttApiKey] = useState(false);
   const [probing, setProbing] = useState(false);
-  const [installing, setInstalling] = useState(false);
+  const [installingTarget, setInstallingTarget] = useState<'stt' | 'tts' | null>(null);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -269,6 +332,17 @@ export function SettingsDrawer({
   const [deletingModelId, setDeletingModelId] = useState<string | null>(null);
   const [confirmDeleteModelId, setConfirmDeleteModelId] = useState<string | null>(null);
   const [confirmRevokeHermesId, setConfirmRevokeHermesId] = useState<string | null>(null);
+  const [hermesBusy, setHermesBusy] = useState(false);
+  const [hermesError, setHermesError] = useState<string | null>(null);
+
+  const [mcpSnippets, setMcpSnippets] = useState<McpSnippetsResponse | null>(null);
+  const [mcpLoading, setMcpLoading] = useState(false);
+  const [mcpError, setMcpError] = useState<string | null>(null);
+  const [copiedMcpKey, setCopiedMcpKey] = useState<string | null>(null);
+  const [auditEntries, setAuditEntries] = useState<AgentAuditEntry[]>([]);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+
   const [llmKeysByEndpoint, setLlmKeysByEndpoint] = useState<Record<string, string>>(() => {
     const ep = (serviceConfig.llm.endpoint || '').replace(/\/+$/, '');
     return ep && serviceConfig.llm.api_key ? { [ep]: serviceConfig.llm.api_key } : {};
@@ -283,6 +357,7 @@ export function SettingsDrawer({
 
   const [capturingHotkey, setCapturingHotkey] = useState(false);
   const [dictationBusy, setDictationBusy] = useState(false);
+  const [checkingPrereqs, setCheckingPrereqs] = useState(false);
   const [dictationFeedback, setDictationFeedback] = useState<{
     kind: 'ok' | 'err';
     text: string;
@@ -300,29 +375,48 @@ export function SettingsDrawer({
   const [tailscaleBusy, setTailscaleBusy] = useState(false);
   const [tailscaleEnableInfo, setTailscaleEnableInfo] =
     useState<TailscaleEnableResponse | null>(null);
+  const [tailscaleQrVisible, setTailscaleQrVisible] = useState(false);
   const [tailscaleError, setTailscaleError] = useState<string | null>(null);
   const [copiedTailscale, setCopiedTailscale] = useState(false);
 
   const [pairingBusy, setPairingBusy] = useState(false);
   const [pairingResult, setPairingResult] = useState<RemotePairingResponse | null>(null);
+  const [lanQrVisible, setLanQrVisible] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [copiedPairing, setCopiedPairing] = useState(false);
 
   const capturingHotkeyRef = useRef(false);
   useEffect(() => {
     capturingHotkeyRef.current = capturingHotkey;
+    if (capturingHotkey) {
+      window.setTimeout(() => hotkeyBoxRef.current?.focus(), 0);
+    }
   }, [capturingHotkey]);
 
-  const prevOpenRef = useRef(false);
-  const drawerTeardownRef = useRef<(() => void) | null>(null);
-  const onCloseRef = useRef(onClose);
-
+  const isConfigDirty = useMemo(
+    () => JSON.stringify(draft) !== JSON.stringify(serviceConfig),
+    [draft, serviceConfig],
+  );
+  const isConfigDirtyRef = useRef(isConfigDirty);
   useEffect(() => {
-    onCloseRef.current = onClose;
-  }, [onClose]);
+    isConfigDirtyRef.current = isConfigDirty;
+    if (!isConfigDirty) {
+      setConfirmCloseOpen(false);
+      setExternalConfigChanged(false);
+    }
+  }, [isConfigDirty]);
 
+  // FE-009: Never clobber unsaved user draft on background serviceConfig resyncs
+  const prevServiceConfigRef = useRef<ServiceConfig>(serviceConfig);
+  const prevServiceConfigJsonRef = useRef<string>(JSON.stringify(serviceConfig));
+  const expectedSelfSttJsonRef = useRef<string | null>(null);
   useEffect(() => {
-    setDraft(serviceConfig);
+    const prevConfig = prevServiceConfigRef.current;
+    const incomingJson = JSON.stringify(serviceConfig);
+    const changed = incomingJson !== prevServiceConfigJsonRef.current;
+    prevServiceConfigRef.current = serviceConfig;
+    prevServiceConfigJsonRef.current = incomingJson;
+
     const ep = (serviceConfig.llm.endpoint || '').replace(/\/+$/, '');
     if (ep && serviceConfig.llm.api_key) {
       setLlmKeysByEndpoint((prev) => ({ ...prev, [ep]: serviceConfig.llm.api_key ?? '' }));
@@ -331,22 +425,83 @@ export function SettingsDrawer({
       const prov = serviceConfig.stt.provider || 'openai';
       setSttCloudKeysByProvider((prev) => ({ ...prev, [prov]: serviceConfig.stt.api_key ?? '' }));
     }
-  }, [serviceConfig]);
 
+    if (!open || !isConfigDirtyRef.current) {
+      expectedSelfSttJsonRef.current = null;
+      setDraft(serviceConfig);
+      setExternalConfigChanged(false);
+    } else if (changed) {
+      const expectedStt = expectedSelfSttJsonRef.current;
+      const isSelfSttSave =
+        expectedStt !== null &&
+        JSON.stringify(serviceConfig.stt) === expectedStt &&
+        JSON.stringify({ ...serviceConfig, stt: prevConfig.stt }) === JSON.stringify(prevConfig);
+      if (isSelfSttSave) {
+        expectedSelfSttJsonRef.current = null;
+      } else {
+        setExternalConfigChanged(true);
+      }
+    }
+  }, [serviceConfig, open]);
+
+  // Reset transient UI state on open/close transitions
+  const wasOpenRef = useRef(false);
   useEffect(() => {
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
     if (!open) {
       setCapturingHotkey(false);
       setShowLlmApiKey(false);
+      setShowSttApiKey(false);
       setConfirmDeleteModelId(null);
       setConfirmRevokeHermesId(null);
+      setConfirmCloseOpen(false);
+      setExternalConfigChanged(false);
       return;
+    }
+    if (!wasOpen) {
+      setDraft(serviceConfig);
+      setExternalConfigChanged(false);
+      setConfirmCloseOpen(false);
     }
     if (initialTab) {
       setActiveTab(initialTab);
       setNotice(null);
     }
-  }, [open, initialTab]);
+  }, [open, initialTab, serviceConfig]);
 
+  // Lock body scroll while drawer is open
+  useEffect(() => {
+    if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [open]);
+
+  const handleAttemptClose = useCallback(() => {
+    if (capturingHotkeyRef.current) {
+      setCapturingHotkey(false);
+      setDictationFeedback(null);
+      return;
+    }
+    if (isConfigDirtyRef.current) {
+      setConfirmCloseOpen(true);
+      return;
+    }
+    setConfirmCloseOpen(false);
+    onClose();
+  }, [onClose]);
+
+  // Shared focus-trap hook (WAVE2_INTERFACE_CONTRACT 2.1): toggling theme/tabs never resets focus
+  useFocusTrap(panelRef, open, {
+    onClose: handleAttemptClose,
+    returnFocusTo,
+    initialFocusRef: panelRef,
+  });
+
+  // Independent effect #1: load STT catalog (FE-039)
   const loadSttCatalog = useCallback(async () => {
     if (connectionMode !== 'connected') {
       setSttCatalog({
@@ -366,9 +521,14 @@ export function SettingsDrawer({
         wasSttBusyRef.current = isSttCatalogBusy(res);
       }
     } catch {
-      // keep fallback catalog
+      // keep current catalog
     }
   }, [connectionMode, serviceConfig.stt.model]);
+
+  useEffect(() => {
+    if (!open) return;
+    void loadSttCatalog();
+  }, [open, loadSttCatalog]);
 
   const sttCatalogBusy = useMemo(() => isSttCatalogBusy(sttCatalog), [sttCatalog]);
 
@@ -407,6 +567,7 @@ export function SettingsDrawer({
     };
   }, [open, connectionMode, sttCatalogBusy, onProbeHealth]);
 
+  // Independent effect #2: load Tailscale lazily when 'remote' tab is opened (FE-039)
   const loadTailscaleStatus = useCallback(async () => {
     if (connectionMode !== 'connected') {
       setTailscaleStatus(null);
@@ -428,10 +589,13 @@ export function SettingsDrawer({
   }, [connectionMode]);
 
   useEffect(() => {
-    if (!open) return;
-    void loadSttCatalog();
+    if (!open || activeTab !== 'remote') return;
     void loadTailscaleStatus();
+  }, [open, activeTab, loadTailscaleStatus]);
 
+  // Independent effect #3: subscribe to Dynamic Island state once while open (FE-039)
+  useEffect(() => {
+    if (!open) return;
     let active = true;
     let unlisten: (() => void) | null = null;
     void islandGetState().then((st) => {
@@ -447,77 +611,79 @@ export function SettingsDrawer({
       active = false;
       unlisten?.();
     };
-  }, [open, loadSttCatalog, loadTailscaleStatus]);
+  }, [open]);
 
-  const isConfigDirty = useMemo(
-    () => JSON.stringify(draft) !== JSON.stringify(serviceConfig),
-    [draft, serviceConfig],
-  );
+  // Lazy-load MCP snippets & Audit log inside System -> Advanced -> MCP & Audit
+  const loadMcpData = useCallback(async () => {
+    setMcpLoading(true);
+    setMcpError(null);
+    try {
+      if (onLoadMcpSnippets) {
+        const res = await onLoadMcpSnippets();
+        setMcpSnippets(res);
+      } else if (connectionMode === 'connected') {
+        const res = await callegaClient.getMcpSnippets();
+        setMcpSnippets(res);
+      } else {
+        setMcpSnippets(null);
+        setMcpError(
+          isDemoMode
+            ? 'В демо-режиме конфиги MCP доступны после подключения службы Callega.'
+            : 'Подключите службу Callega, чтобы загрузить MCP-конфиги.',
+        );
+      }
+    } catch (err) {
+      setMcpError(
+        err instanceof Error ? err.message : 'Не удалось загрузить MCP-конфиги',
+      );
+    } finally {
+      setMcpLoading(false);
+    }
+  }, [onLoadMcpSnippets, connectionMode, isDemoMode]);
+
+  const loadAuditData = useCallback(async () => {
+    setAuditLoading(true);
+    setAuditError(null);
+    try {
+      if (onListAudit) {
+        const entries = await onListAudit();
+        setAuditEntries(entries);
+      } else if (connectionMode === 'connected') {
+        const res = await callegaClient.listAudit({ limit: 30 });
+        setAuditEntries(res.entries);
+      } else if (isDemoMode) {
+        setAuditEntries(DEMO_AUDIT);
+      } else {
+        setAuditEntries([]);
+        setAuditError('Нет связи со службой Callega.');
+      }
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : 'Не удалось загрузить журнал');
+    } finally {
+      setAuditLoading(false);
+    }
+  }, [onListAudit, connectionMode, isDemoMode]);
 
   useEffect(() => {
-    const wasOpen = prevOpenRef.current;
-    prevOpenRef.current = open;
-    if (open === wasOpen) return;
-
-    if (open) {
-      const prevOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      const focusTimer = window.setTimeout(() => closeBtnRef.current?.focus(), 0);
-
-      const handleKeyDown = (event: KeyboardEvent) => {
-        if (event.key === 'Escape') {
-          if (capturingHotkeyRef.current) {
-            event.preventDefault();
-            event.stopPropagation();
-            setCapturingHotkey(false);
-            setDictationFeedback(null);
-            return;
-          }
-          event.preventDefault();
-          onCloseRef.current();
-          return;
-        }
-        if (event.key !== 'Tab' || !panelRef.current) return;
-        const focusables = getFocusableElements(panelRef.current);
-        if (focusables.length === 0) {
-          event.preventDefault();
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const active = document.activeElement as HTMLElement | null;
-        if (event.shiftKey) {
-          if (!active || active === first || !panelRef.current.contains(active)) {
-            event.preventDefault();
-            last.focus();
-          }
-        } else if (!active || active === last || !panelRef.current.contains(active)) {
-          event.preventDefault();
-          first.focus();
-        }
-      };
-
-      document.addEventListener('keydown', handleKeyDown, true);
-      drawerTeardownRef.current = () => {
-        window.clearTimeout(focusTimer);
-        document.removeEventListener('keydown', handleKeyDown, true);
-        document.body.style.overflow = prevOverflow;
-      };
-      return;
+    if (!open || activeTab !== 'system' || !advancedOpen || !devToolsOpen) return;
+    if (devSubTab === 'mcp' && !mcpSnippets && !mcpLoading) {
+      void loadMcpData();
+    } else if (devSubTab === 'audit' && auditEntries.length === 0 && !auditLoading) {
+      void loadAuditData();
     }
-
-    drawerTeardownRef.current?.();
-    drawerTeardownRef.current = null;
-    window.setTimeout(() => returnFocusTo.current?.focus(), 0);
-  }, [open, returnFocusTo]);
-
-  useEffect(
-    () => () => {
-      drawerTeardownRef.current?.();
-      drawerTeardownRef.current = null;
-    },
-    [],
-  );
+  }, [
+    open,
+    activeTab,
+    advancedOpen,
+    devToolsOpen,
+    devSubTab,
+    mcpSnippets,
+    mcpLoading,
+    auditEntries.length,
+    auditLoading,
+    loadMcpData,
+    loadAuditData,
+  ]);
 
   const tailscaleShareUrl = useMemo(() => {
     if (tailscaleEnableInfo?.pairing_url) return tailscaleEnableInfo.pairing_url;
@@ -560,12 +726,79 @@ export function SettingsDrawer({
     (h) => h.kind === 'stt' || h.service_id === 'stt-gigaam' || h.service_id === 'stt-manual',
   );
   const sttReady =
-    sttHealth?.state === 'ready' ||
-    (serviceConfig.stt.mode === 'cloud_api' &&
-      Boolean(serviceConfig.stt.endpoint && serviceConfig.stt.api_key));
+    connectionMode === 'connected' &&
+    (sttHealth?.state === 'ready' ||
+      (serviceConfig.stt.mode === 'cloud_api' &&
+        Boolean(serviceConfig.stt.endpoint && serviceConfig.stt.api_key)));
 
   const activeBindings = hermesStatus.bindings.filter((b) => b.status !== 'revoked');
   const inTauri = isTauriRuntime();
+
+  // Honest Privacy Status rows (Anarlog pattern)
+  const activeSttModelName =
+    sttCatalog.models.find((m) => m.id === (draft.stt.model || sttCatalog.selected_model_id))
+      ?.name ||
+    draft.stt.model ||
+    'GigaAM v4';
+  const sttHost = extractEndpointHost(draft.stt.endpoint);
+  const llmHost = extractEndpointHost(draft.llm.endpoint);
+  const ttsHost = extractEndpointHost(draft.tts.endpoint);
+  const sttIsLocal =
+    draft.stt.mode === 'local_one_click' ||
+    (draft.stt.mode === 'manual' && isLoopbackUrl(draft.stt.endpoint));
+  const llmConfigured = Boolean(draft.llm.endpoint?.trim());
+  const llmIsLocal = !llmConfigured || isLoopbackUrl(draft.llm.endpoint);
+  const ttsIsLocal = draft.tts.mode === 'local_one_click' || isLoopbackUrl(draft.tts.endpoint);
+
+  const privacyRows: Array<{
+    id: string;
+    label: string;
+    badge: string;
+    detail: string;
+    tone: 'local' | 'cloud' | 'neutral';
+  }> = [
+    {
+      id: 'audio',
+      label: 'Аудио захват',
+      badge: 'Локально',
+      detail: 'Только на этом ПК (WebRTC / микрофон)',
+      tone: 'local',
+    },
+    {
+      id: 'stt',
+      label: 'Распознавание речи',
+      badge: sttIsLocal ? 'Локально' : 'Облако',
+      detail:
+        draft.stt.mode === 'local_one_click'
+          ? `${activeSttModelName} · прямо на ПК`
+          : draft.stt.mode === 'manual'
+            ? sttIsLocal
+              ? `Свой локальный сервер (${sttHost || '127.0.0.1'})`
+              : `Внешний сервер (${sttHost || 'сеть'})`
+            : `Аудио уходит в API (${sttHost || draft.stt.provider || 'cloud'})`,
+      tone: sttIsLocal ? 'local' : 'cloud',
+    },
+    {
+      id: 'llm',
+      label: 'LLM брифинг',
+      badge: !llmConfigured ? 'Не настроен' : llmIsLocal ? 'Локально' : 'Облако',
+      detail: !llmConfigured
+        ? 'Текст не покидает ПК'
+        : llmIsLocal
+          ? `Локальный адрес (${llmHost || 'Ollama'})`
+          : `Транскрипт уходит в ${llmHost || 'облачный API'}`,
+      tone: !llmConfigured ? 'neutral' : llmIsLocal ? 'local' : 'cloud',
+    },
+    {
+      id: 'tts',
+      label: 'Синтез голоса',
+      badge: ttsIsLocal ? 'Локально' : 'Сеть',
+      detail: ttsIsLocal
+        ? 'Локальный движок на этом ПК'
+        : `Внешний сервер (${ttsHost || 'endpoint'})`,
+      tone: ttsIsLocal ? 'local' : 'cloud',
+    },
+  ];
 
   const handleSttModeSwitch = (mode: SttMode) => {
     setNotice(null);
@@ -628,36 +861,54 @@ export function SettingsDrawer({
     });
   };
 
+  // FE-011: Targeted STT-only config update — NEVER commits dirty edits from other tabs
   const handleSelectSttModel = async (modelId: string) => {
+    if (isDisconnectedLive) {
+      setNotice({
+        kind: 'err',
+        text: 'Нет связи со службой Callega — переключение модели недоступно.',
+      });
+      return;
+    }
     setSelectingModelId(modelId);
     setConfirmDeleteModelId(null);
     setNotice(null);
     try {
-      if (connectionMode === 'connected') {
+      const nextStt: ServiceConfig['stt'] = {
+        ...serviceConfig.stt,
+        mode: 'local_one_click',
+        provider: null,
+        endpoint: null,
+        api_key: null,
+        model: modelId,
+      };
+      const targetedConfig: ServiceConfig = {
+        ...serviceConfig,
+        stt: nextStt,
+      };
+      const modelName = sttCatalog.models.find((m) => m.id === modelId)?.name ?? modelId;
+
+      if (connectionMode === 'connected' && !isDemoMode) {
         const updated = await callegaClient.selectSttModel(modelId);
         setSttCatalog(updated);
         wasSttBusyRef.current = isSttCatalogBusy(updated);
-        const nextDraft: ServiceConfig = {
-          ...draft,
-          stt: { ...draft.stt, mode: 'local_one_click', model: modelId },
-        };
-        setDraft(nextDraft);
-        await onSaveServiceConfig(nextDraft).catch(() => {});
+        setDraft((prev) => ({ ...prev, stt: nextStt }));
+        expectedSelfSttJsonRef.current = JSON.stringify(nextStt);
+        await onSaveServiceConfig(targetedConfig).catch(() => {
+          expectedSelfSttJsonRef.current = null;
+        });
         if (!isSttCatalogBusy(updated)) {
           await onProbeHealth().catch(() => {});
         }
+        setNotice({ kind: 'ok', text: `Активная модель STT: ${modelName}.` });
       } else {
         setSttCatalog((prev) => ({ ...prev, selected_model_id: modelId }));
-        const nextDraft: ServiceConfig = {
-          ...draft,
-          stt: { ...draft.stt, mode: 'local_one_click', model: modelId },
-        };
-        setDraft(nextDraft);
-        await onSaveServiceConfig(nextDraft);
+        setDraft((prev) => ({ ...prev, stt: nextStt }));
+        setNotice({
+          kind: 'ok',
+          text: `Демо-предпросмотр: выбрана модель ${modelName} (служба не изменена).`,
+        });
       }
-      const modelName =
-        sttCatalog.models.find((m) => m.id === modelId)?.name ?? modelId;
-      setNotice({ kind: 'ok', text: `Активная модель STT: ${modelName}.` });
     } catch (err) {
       setNotice({
         kind: 'err',
@@ -669,16 +920,27 @@ export function SettingsDrawer({
   };
 
   const handleDownloadSttModel = async (modelId: string) => {
+    if (isDisconnectedLive) {
+      setNotice({
+        kind: 'err',
+        text: 'Нет связи со службой Callega — загрузка моделей недоступна.',
+      });
+      return;
+    }
     setDownloadingModelId(modelId);
     setConfirmDeleteModelId(null);
     setNotice(null);
     try {
-      if (connectionMode === 'connected') {
+      if (connectionMode === 'connected' && !isDemoMode) {
         const updated = await callegaClient.downloadSttModel(modelId);
         setSttCatalog(updated);
         const busy = isSttCatalogBusy(updated);
         wasSttBusyRef.current = busy;
-        if (!busy && (updated.engine_state === 'ready' || updated.models.find((m) => m.id === modelId)?.installed)) {
+        if (
+          !busy &&
+          (updated.engine_state === 'ready' ||
+            updated.models.find((m) => m.id === modelId)?.installed)
+        ) {
           await onProbeHealth().catch(() => {});
         }
       } else {
@@ -694,7 +956,10 @@ export function SettingsDrawer({
           ),
         }));
         const modelName = sttCatalog.models.find((m) => m.id === modelId)?.name ?? modelId;
-        setNotice({ kind: 'ok', text: `Модель ${modelName} готова (демо).` });
+        setNotice({
+          kind: 'ok',
+          text: `Демо-предпросмотр: модель ${modelName} отмечена готовой (без реальной загрузки).`,
+        });
       }
     } catch (err) {
       setNotice({
@@ -707,14 +972,23 @@ export function SettingsDrawer({
   };
 
   const handleDeleteSttModel = async (modelId: string) => {
+    if (isDisconnectedLive) {
+      setNotice({
+        kind: 'err',
+        text: 'Нет связи со службой Callega — удаление недоступно.',
+      });
+      return;
+    }
     setDeletingModelId(modelId);
     setConfirmDeleteModelId(null);
     setNotice(null);
     try {
-      if (connectionMode === 'connected') {
+      const modelName = sttCatalog.models.find((m) => m.id === modelId)?.name ?? modelId;
+      if (connectionMode === 'connected' && !isDemoMode) {
         const updated = await callegaClient.deleteSttModel(modelId);
         setSttCatalog(updated);
         await onProbeHealth().catch(() => {});
+        setNotice({ kind: 'ok', text: `Файл модели ${modelName} удалён.` });
       } else {
         setSttCatalog((prev) => ({
           ...prev,
@@ -724,9 +998,11 @@ export function SettingsDrawer({
               : m,
           ),
         }));
+        setNotice({
+          kind: 'ok',
+          text: `Демо-предпросмотр: модель ${modelName} скрыта (файлы на ПК не затронуты).`,
+        });
       }
-      const modelName = sttCatalog.models.find((m) => m.id === modelId)?.name ?? modelId;
-      setNotice({ kind: 'ok', text: `Файл модели ${modelName} удалён.` });
     } catch (err) {
       setNotice({
         kind: 'err',
@@ -737,21 +1013,49 @@ export function SettingsDrawer({
     }
   };
 
-  const handleSaveConfig = async (e?: React.FormEvent) => {
-    e?.preventDefault();
+  const saveDraftConfig = async (): Promise<boolean> => {
     setSaving(true);
     setNotice(null);
     try {
+      if (isDemoMode || connectionMode !== 'connected') {
+        await onSaveServiceConfig(draft);
+        setNotice({
+          kind: 'ok',
+          text: isDemoMode
+            ? 'Демо-режим: изменения применены только для предпросмотра (служба не затронута).'
+            : 'Нет связи со службой — изменения сохранены только локально в окне.',
+        });
+        return true;
+      }
       await onSaveServiceConfig(draft);
-      setNotice({
-        kind: 'ok',
-        text: isOfflineDemo ? 'Сохранено локально.' : 'Параметры применены.',
-      });
+      setNotice({ kind: 'ok', text: 'Параметры применены к службе Callega.' });
+      return true;
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Ошибка сохранения' });
+      return false;
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSaveConfig = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    await saveDraftConfig();
+  };
+
+  const handleSaveAndClose = async () => {
+    const ok = await saveDraftConfig();
+    if (ok) {
+      setConfirmCloseOpen(false);
+      onClose();
+    }
+  };
+
+  const handleDiscardAndClose = () => {
+    setDraft(serviceConfig);
+    setConfirmCloseOpen(false);
+    setExternalConfigChanged(false);
+    onClose();
   };
 
   const handleProbe = async () => {
@@ -760,7 +1064,13 @@ export function SettingsDrawer({
     try {
       await onProbeHealth();
       await loadSttCatalog();
-      setNotice({ kind: 'ok', text: 'Статус служб обновлён.' });
+      setNotice({
+        kind: 'ok',
+        text:
+          connectionMode === 'connected' && !isDemoMode
+            ? 'Статус служб обновлён.'
+            : 'Проверка выполнена (служба не подключена или включён демо-режим).',
+      });
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Ошибка проверки' });
     } finally {
@@ -769,7 +1079,14 @@ export function SettingsDrawer({
   };
 
   const handleInstallSpeech = async (includeTts: boolean) => {
-    setInstalling(true);
+    if (isDemoMode || connectionMode !== 'connected') {
+      setNotice({
+        kind: 'err',
+        text: 'Подключите службу Callega вне демо-режима для установки локального стека.',
+      });
+      return;
+    }
+    setInstallingTarget(includeTts ? 'tts' : 'stt');
     setNotice(null);
     try {
       const res = await onInstallLocalStt(includeTts);
@@ -778,7 +1095,44 @@ export function SettingsDrawer({
     } catch (err) {
       setNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Ошибка установки' });
     } finally {
-      setInstalling(false);
+      setInstallingTarget(null);
+    }
+  };
+
+  const handleRefreshHermes = async () => {
+    setHermesBusy(true);
+    setHermesError(null);
+    try {
+      await onRefreshHermesStatus();
+    } catch (err) {
+      setHermesError(
+        err instanceof Error ? err.message : 'Не удалось обновить статус Hermes MCP',
+      );
+    } finally {
+      setHermesBusy(false);
+    }
+  };
+
+  const handleRevokeHermes = async (bindingId: string) => {
+    setConfirmRevokeHermesId(null);
+    setHermesBusy(true);
+    setHermesError(null);
+    try {
+      await onRevokeHermesBinding(bindingId);
+    } catch (err) {
+      setHermesError(
+        err instanceof Error ? err.message : 'Не удалось отозвать привязку Hermes',
+      );
+    } finally {
+      setHermesBusy(false);
+    }
+  };
+
+  const handleCopyMcpSnippet = async (key: string, text: string) => {
+    const ok = await copyTextUniversal(text);
+    if (ok) {
+      setCopiedMcpKey(key);
+      window.setTimeout(() => setCopiedMcpKey((prev) => (prev === key ? null : prev)), 1500);
     }
   };
 
@@ -801,6 +1155,15 @@ export function SettingsDrawer({
       });
     } finally {
       setDictationBusy(false);
+    }
+  };
+
+  const handleRecheckPrereqs = async () => {
+    setCheckingPrereqs(true);
+    try {
+      await onCheckDictationPrereqs();
+    } finally {
+      setCheckingPrereqs(false);
     }
   };
 
@@ -901,8 +1264,8 @@ export function SettingsDrawer({
   };
 
   const handleToggleTailscale = async () => {
-    if (connectionMode !== 'connected') {
-      setTailscaleError('Подключите службу Callega для управления Tailscale.');
+    if (connectionMode !== 'connected' || isDemoMode) {
+      setTailscaleError('Подключите службу Callega вне демо-режима для управления Tailscale.');
       return;
     }
     const isActive = Boolean(tailscaleStatus?.serve_active);
@@ -912,10 +1275,12 @@ export function SettingsDrawer({
       if (isActive) {
         await callegaClient.disableTailscale();
         setTailscaleEnableInfo(null);
+        setTailscaleQrVisible(false);
         setTailscaleStatus((prev) => (prev ? { ...prev, serve_active: false } : prev));
       } else {
         const enabled = await callegaClient.enableTailscale();
         setTailscaleEnableInfo(enabled);
+        setTailscaleQrVisible(true);
         setTailscaleStatus((prev) => ({
           installed: true,
           logged_in: true,
@@ -936,13 +1301,25 @@ export function SettingsDrawer({
     }
   };
 
+  const handleToggleTailscaleQr = async () => {
+    if (tailscaleQrVisible) {
+      setTailscaleQrVisible(false);
+      return;
+    }
+    setTailscaleQrVisible(true);
+    if (!tailscaleEnableInfo && connectionMode === 'connected' && !isDemoMode) {
+      await handleRefreshTailscaleToken();
+    }
+  };
+
   const handleRefreshTailscaleToken = async () => {
-    if (connectionMode !== 'connected') return;
+    if (connectionMode !== 'connected' || isDemoMode) return;
     setTailscaleBusy(true);
     setTailscaleError(null);
     try {
       const enabled = await callegaClient.enableTailscale();
       setTailscaleEnableInfo(enabled);
+      setTailscaleQrVisible(true);
     } catch (err) {
       setTailscaleError(
         err instanceof Error ? err.message : 'Не удалось обновить QR-токен Tailscale.',
@@ -962,23 +1339,37 @@ export function SettingsDrawer({
   };
 
   const handleGeneratePairing = async () => {
+    if (isDemoMode || connectionMode !== 'connected') {
+      setPairingResult(null);
+      setPairingError(
+        isDemoMode
+          ? 'Выйдите из демо-режима и подключите службу Callega для создания QR-кода.'
+          : 'Служба Callega не запущена — подключите её для создания QR-кода.',
+      );
+      return;
+    }
     setPairingBusy(true);
     setPairingError(null);
     try {
       const res = await onCreateRemotePairing();
       setPairingResult(res);
+      setLanQrVisible(true);
     } catch (err) {
       setPairingResult(null);
       setPairingError(
-        connectionMode !== 'connected'
-          ? 'Служба Callega не запущена — подключите её для создания QR-кода.'
-          : err instanceof Error
-            ? err.message
-            : 'Не удалось создать ссылку подключения.',
+        err instanceof Error ? err.message : 'Не удалось создать ссылку подключения.',
       );
     } finally {
       setPairingBusy(false);
     }
+  };
+
+  const handleToggleLanQr = async () => {
+    if (pairingUrl) {
+      setLanQrVisible((v) => !v);
+      return;
+    }
+    await handleGeneratePairing();
   };
 
   const handleCopyPairing = async () => {
@@ -1027,7 +1418,7 @@ export function SettingsDrawer({
     },
     {
       id: 'remote',
-      label: 'Телефон и Telegram',
+      label: 'Телефон и TG',
       dotColor: tailscaleActive ? 'var(--status-live-dot)' : undefined,
     },
     {
@@ -1036,64 +1427,125 @@ export function SettingsDrawer({
     },
   ];
 
+  const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let nextIdx: number | null = null;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      nextIdx = (idx + 1) % navTabs.length;
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      nextIdx = (idx - 1 + navTabs.length) % navTabs.length;
+    } else if (event.key === 'Home') {
+      nextIdx = 0;
+    } else if (event.key === 'End') {
+      nextIdx = navTabs.length - 1;
+    }
+    if (nextIdx === null) return;
+    event.preventDefault();
+    const nextTab = navTabs[nextIdx];
+    setActiveTab(nextTab.id);
+    setNotice(null);
+    tabButtonRefs.current[nextTab.id]?.focus();
+  };
+
+  const llmHasKey = Boolean(draft.llm.api_key?.trim());
+  const llmStatusDot = llmHasKey
+    ? 'var(--status-live-dot)'
+    : llmConfigured && llmIsLocal
+      ? 'var(--text-muted)'
+      : 'var(--status-warn-dot)';
+  const llmStatusLabel = llmHasKey
+    ? 'Ключ задан'
+    : llmConfigured && llmIsLocal
+      ? 'Локальный адрес (не проверен)'
+      : 'Не настроен';
+
+  const prereqSttReady = dictationPrereqs ? dictationPrereqs.sttReady : sttReady;
+  const prereqMicReady = dictationPrereqs ? dictationPrereqs.microphoneAvailable : null;
+  const prereqHotkeyOk = dictation.enabled && dictation.registered;
+  const prereqHotkeyConflict = dictation.enabled && !dictation.registered;
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4"
+      className="fixed inset-0 z-50 flex items-stretch justify-center p-0 sm:items-center sm:p-4"
       style={{ backgroundColor: 'var(--backdrop-color)' }}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) handleAttemptClose();
       }}
     >
       <div
         ref={panelRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="settings-drawer-title"
-        className="v3-settings-shell"
+        className="v3-settings-shell outline-none max-sm:fixed max-sm:inset-0 max-sm:h-[100dvh] max-sm:max-h-none max-sm:w-full max-sm:max-w-none max-sm:rounded-none max-sm:border-0"
       >
         {/* Single close button shared across mobile & desktop */}
         <button
-          ref={closeBtnRef}
           type="button"
-          onClick={onClose}
-          className="icon-btn absolute top-2.5 right-3 z-20 h-7 w-7 sm:top-3 sm:right-4"
+          onClick={handleAttemptClose}
+          className="icon-btn absolute top-2.5 right-3 z-20 h-9 w-9 sm:top-3 sm:right-4 sm:h-8 sm:w-8"
           aria-label="Закрыть настройки"
         >
-          <X className="h-3.5 w-3.5" />
+          <X className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
         </button>
 
         <aside className="v3-settings-nav" aria-label="Разделы настроек">
-          <div className="flex items-center justify-between gap-2 px-1.5 pr-9 pb-1 sm:pr-1.5 sm:pb-3">
-            <h2
-              id="settings-drawer-title"
-              className="inline-flex items-center gap-2 text-[13.5px] font-semibold"
-              style={{ letterSpacing: '-0.015em' }}
-            >
-              <Settings className="h-3.5 w-3.5" style={{ color: 'var(--text-secondary)' }} />
-              Настройки
-            </h2>
+          <div className="flex items-center justify-between gap-2 px-1 pr-11 pb-1.5 sm:px-1.5 sm:pr-1.5 sm:pb-3">
+            <div className="flex min-w-0 items-center gap-2">
+              <h2
+                id="settings-drawer-title"
+                className="inline-flex items-center gap-2 text-[14px] font-semibold sm:text-[13.5px]"
+                style={{ letterSpacing: '-0.015em' }}
+              >
+                <Settings className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-secondary)' }} />
+                Настройки
+              </h2>
+              {isDemoMode && (
+                <span
+                  className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                  style={{
+                    backgroundColor: 'var(--status-warn-bg)',
+                    color: 'var(--status-warn-text)',
+                    boxShadow: '0 0 0 1px var(--status-warn-border)',
+                  }}
+                >
+                  Демо
+                </span>
+              )}
+            </div>
           </div>
 
-          <div className="v3-settings-nav-list flex flex-col gap-1" role="tablist">
-            {navTabs.map((tab) => {
+          <div
+            className="grid grid-cols-2 gap-1.5 sm:flex sm:flex-col sm:gap-1"
+            role="tablist"
+            aria-label="Разделы настроек"
+          >
+            {navTabs.map((tab, idx) => {
               const active = activeTab === tab.id;
               return (
                 <button
                   key={tab.id}
+                  ref={(el) => {
+                    tabButtonRefs.current[tab.id] = el;
+                  }}
+                  id={`settings-tab-${tab.id}`}
                   type="button"
                   role="tab"
                   aria-selected={active}
+                  aria-controls={`settings-panel-${tab.id}`}
+                  tabIndex={active ? 0 : -1}
                   data-active={active ? 'true' : 'false'}
+                  onKeyDown={(e) => handleTabKeyDown(e, idx)}
                   onClick={() => {
                     setActiveTab(tab.id);
                     setNotice(null);
                   }}
-                  className="v3-settings-tab"
+                  className="v3-settings-tab min-h-9 w-full justify-between px-2.5 py-2 text-[12px] sm:px-3 sm:py-2.5 sm:text-[12.5px]"
                 >
-                  <span>{tab.label}</span>
+                  <span className="truncate">{tab.label}</span>
                   {tab.dotColor && (
                     <span
-                      className="v2-dot"
+                      className="v2-dot shrink-0"
                       style={{ backgroundColor: tab.dotColor }}
                       aria-hidden="true"
                     />
@@ -1106,21 +1558,189 @@ export function SettingsDrawer({
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           <div
-            className="hidden items-center justify-between gap-3 py-3.5 pr-12 pl-6 sm:flex"
+            className="hidden items-center justify-between gap-3 py-3.5 pr-14 pl-6 sm:flex"
             style={{ boxShadow: '0 1px 0 var(--border-subtle)' }}
           >
             <div className="truncate text-[14px] font-semibold" style={{ letterSpacing: '-0.015em' }}>
               {navTabs.find((t) => t.id === activeTab)?.label}
             </div>
+            {isDemoMode && (
+              <span
+                className="shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+                style={{
+                  backgroundColor: 'var(--status-warn-bg)',
+                  color: 'var(--status-warn-text)',
+                  boxShadow: '0 0 0 1px var(--status-warn-border)',
+                }}
+              >
+                Демо-предпросмотр · без записи в службу
+              </span>
+            )}
           </div>
+
+          {/* FE-010: Inline confirmation banner when closing with unsaved changes */}
+          {confirmCloseOpen && isConfigDirty && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs sm:px-6"
+              style={{
+                backgroundColor: 'var(--status-warn-bg)',
+                color: 'var(--status-warn-text)',
+                boxShadow: '0 1px 0 var(--status-warn-border)',
+              }}
+            >
+              <div className="flex items-center gap-2 font-medium">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>Есть несохранённые изменения</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleSaveAndClose()}
+                  className="btn-primary h-7 px-2.5 text-[11.5px]"
+                >
+                  {saving ? 'Сохранение…' : 'Сохранить'}
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={handleDiscardAndClose}
+                  className="btn-danger h-7 px-2.5 text-[11.5px]"
+                >
+                  Сбросить
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setConfirmCloseOpen(false)}
+                  className="btn-ghost h-7 px-2 text-[11.5px]"
+                >
+                  Остаться
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* FE-009: Non-destructive banner if daemon config changed while user has unsaved edits */}
+          {externalConfigChanged && isConfigDirty && !confirmCloseOpen && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-[11.5px] sm:px-6"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                color: 'var(--text-secondary)',
+                boxShadow: '0 1px 0 var(--border-subtle)',
+              }}
+            >
+              <span>Конфигурация службы обновилась в фоне. Ваши несохранённые правки сохранены.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setDraft(serviceConfig);
+                  setExternalConfigChanged(false);
+                }}
+                className="btn-secondary h-7 px-2.5 text-[11px]"
+              >
+                Обновить поля
+              </button>
+            </div>
+          )}
 
           <form
             onSubmit={handleSaveConfig}
             className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
           >
-            <div className="flex min-w-0 flex-1 flex-col gap-4 overflow-x-hidden overflow-y-auto px-3.5 py-3.5 sm:px-6 sm:py-5">
+            <div
+              id={`settings-panel-${activeTab}`}
+              role="tabpanel"
+              aria-labelledby={`settings-tab-${activeTab}`}
+              className="flex min-w-0 flex-1 flex-col gap-4 overflow-x-hidden overflow-y-auto px-3.5 py-3.5 sm:px-6 sm:py-5"
+            >
               {activeTab === 'speech' && (
                 <>
+                  {/* Honest Privacy Status Card (Anarlog pattern) */}
+                  <section
+                    aria-label="Статус приватности"
+                    className="flex flex-col gap-2.5 rounded-[12px] p-3.5"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      boxShadow: 'var(--ring-subtle), var(--inset-top)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <ShieldCheck
+                          className="h-4 w-4 shrink-0"
+                          style={{ color: 'var(--status-live-dot)' }}
+                        />
+                        <span className="text-[13px] font-semibold">Статус приватности</span>
+                      </div>
+                      <span
+                        className="text-[11px]"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {sttIsLocal && llmIsLocal && ttsIsLocal
+                          ? 'Всё остаётся на этом ПК'
+                          : 'Часть шагов использует внешний API'}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                      {privacyRows.map((row) => (
+                        <div
+                          key={row.id}
+                          className="flex min-w-0 items-center justify-between gap-2 rounded-[9px] px-2.5 py-2"
+                          style={{
+                            backgroundColor: 'var(--bg-panel)',
+                            boxShadow: 'var(--ring-subtle)',
+                          }}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-[12px] font-medium">{row.label}</div>
+                            <div
+                              className="truncate text-[10.5px]"
+                              style={{ color: 'var(--text-muted)' }}
+                              title={row.detail}
+                            >
+                              {row.detail}
+                            </div>
+                          </div>
+                          <span
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                            style={{
+                              backgroundColor:
+                                row.tone === 'local'
+                                  ? 'var(--status-live-bg)'
+                                  : row.tone === 'cloud'
+                                    ? 'var(--status-warn-bg)'
+                                    : 'var(--bg-surface)',
+                              color:
+                                row.tone === 'local'
+                                  ? 'var(--status-live-text)'
+                                  : row.tone === 'cloud'
+                                    ? 'var(--status-warn-text)'
+                                    : 'var(--text-secondary)',
+                              boxShadow:
+                                row.tone === 'local'
+                                  ? '0 0 0 1px var(--status-live-border)'
+                                  : row.tone === 'cloud'
+                                    ? '0 0 0 1px var(--status-warn-border)'
+                                    : 'var(--ring-subtle)',
+                            }}
+                          >
+                            {row.tone === 'local' ? (
+                              <Lock className="h-2.5 w-2.5" />
+                            ) : row.tone === 'cloud' ? (
+                              <Cloud className="h-2.5 w-2.5" />
+                            ) : null}
+                            {row.badge}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-2">
                       <span className="text-[13.5px] font-semibold">Распознавание речи</span>
@@ -1128,7 +1748,7 @@ export function SettingsDrawer({
                         type="button"
                         onClick={() => void handleProbe()}
                         disabled={probing}
-                        className="icon-btn h-7 w-7"
+                        className="icon-btn h-8 w-8"
                         title="Проверить состояние STT"
                         aria-label="Проверить состояние STT"
                       >
@@ -1162,13 +1782,37 @@ export function SettingsDrawer({
                   </div>
 
                   {draft.stt.mode === 'local_one_click' && (() => {
-                    const backendLabel = formatBackendLabel(sttCatalog.active_backend);
+                    const backendLabel = isDisconnectedLive
+                      ? null
+                      : formatBackendLabel(sttCatalog.active_backend);
                     const runtimePct = Math.max(
                       0,
                       Math.min(100, Math.round(sttCatalog.runtime_progress_pct ?? 0)),
                     );
                     return (
                       <div className="flex flex-col gap-2.5">
+                        {isDisconnectedLive && (
+                          <div
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-3 py-2.5 text-[12px]"
+                            style={{
+                              backgroundColor: 'var(--status-warn-bg)',
+                              color: 'var(--status-warn-text)',
+                              boxShadow: '0 0 0 1px var(--status-warn-border)',
+                            }}
+                          >
+                            <span>
+                              Нет связи со службой Callega — статус локальных моделей неизвестен.
+                            </span>
+                            <button
+                              type="button"
+                              onClick={onReconnect}
+                              className="btn-secondary h-7 px-2.5 text-[11px]"
+                            >
+                              Подключить
+                            </button>
+                          </div>
+                        )}
+
                         <div className="flex flex-col gap-2 px-0.5">
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
                             <div className="inline-flex flex-wrap items-center gap-2">
@@ -1179,7 +1823,7 @@ export function SettingsDrawer({
                                 <span className="v3-backend-pill">{backendLabel}</span>
                               )}
                             </div>
-                            {sttCatalog.engine_state === 'loading' && (
+                            {!isDisconnectedLive && sttCatalog.engine_state === 'loading' && (
                               <span
                                 className="font-mono-tabular text-[11px]"
                                 style={{ color: 'var(--text-secondary)' }}
@@ -1189,7 +1833,7 @@ export function SettingsDrawer({
                             )}
                           </div>
 
-                          {sttCatalog.runtime_downloading && (
+                          {!isDisconnectedLive && sttCatalog.runtime_downloading && (
                             <div
                               className="flex flex-col gap-1.5 rounded-[10px] px-3 py-2"
                               style={{
@@ -1214,7 +1858,7 @@ export function SettingsDrawer({
                             </div>
                           )}
 
-                          {sttCatalog.engine_error && (
+                          {!isDisconnectedLive && sttCatalog.engine_error && (
                             <div
                               className="rounded-[9px] px-3 py-2 text-[11.5px]"
                               style={{
@@ -1229,13 +1873,16 @@ export function SettingsDrawer({
                         </div>
 
                         {sttCatalog.models.map((model) => {
-                          const isSelected = sttCatalog.selected_model_id === model.id;
+                          const isSelected =
+                            !isDisconnectedLive && sttCatalog.selected_model_id === model.id;
                           const isSelecting = selectingModelId === model.id;
                           const isDownloading =
-                            Boolean(model.downloading) || downloadingModelId === model.id;
+                            !isDisconnectedLive &&
+                            (Boolean(model.downloading) || downloadingModelId === model.id);
                           const isDeleting = deletingModelId === model.id;
-                          const isInstalled =
-                            model.installed !== undefined
+                          const isInstalled = isDisconnectedLive
+                            ? false
+                            : model.installed !== undefined
                               ? Boolean(model.installed)
                               : isSelected && sttReady;
                           const ruScore = modelRuScore(model);
@@ -1315,7 +1962,17 @@ export function SettingsDrawer({
                               </div>
 
                               <div className="v3-model-actions">
-                                {isDownloading ? (
+                                {isDisconnectedLive ? (
+                                  <span
+                                    className="rounded-[8px] px-2.5 py-1 text-[11.5px]"
+                                    style={{
+                                      color: 'var(--text-muted)',
+                                      boxShadow: 'var(--ring-subtle)',
+                                    }}
+                                  >
+                                    Офлайн
+                                  </span>
+                                ) : isDownloading ? (
                                   <div className="flex w-[156px] flex-col gap-1">
                                     <div
                                       className="font-mono-tabular flex items-center justify-between gap-2 text-[11px]"
@@ -1341,7 +1998,7 @@ export function SettingsDrawer({
                                         type="button"
                                         disabled={isDeleting}
                                         onClick={() => void handleDeleteSttModel(model.id)}
-                                        className="btn-danger h-[30px] px-2.5 text-[11.5px]"
+                                        className="btn-danger h-8 px-2.5 text-[11.5px]"
                                       >
                                         {isDeleting ? 'Удаляем…' : 'Удалить?'}
                                       </button>
@@ -1349,7 +2006,7 @@ export function SettingsDrawer({
                                         type="button"
                                         disabled={isDeleting}
                                         onClick={() => setConfirmDeleteModelId(null)}
-                                        className="btn-ghost h-[30px] px-2 text-[11.5px]"
+                                        className="btn-ghost h-8 px-2 text-[11.5px]"
                                       >
                                         Отмена
                                       </button>
@@ -1413,7 +2070,7 @@ export function SettingsDrawer({
                                 )}
                               </div>
 
-                              {model.error && (
+                              {!isDisconnectedLive && model.error && (
                                 <div className="v3-model-row-error">
                                   <span className="min-w-0 truncate" title={model.error}>
                                     {model.error}
@@ -1456,7 +2113,7 @@ export function SettingsDrawer({
                           onChange={(e) =>
                             setDraft((prev) => ({
                               ...prev,
-                              stt: { ...prev.stt, endpoint: e.target.value || null },
+                              stt: { ...prev.stt, endpoint: e.target.value.trim() || null },
                             }))
                           }
                           placeholder="http://127.0.0.1:8765"
@@ -1473,7 +2130,7 @@ export function SettingsDrawer({
                           onChange={(e) =>
                             setDraft((prev) => ({
                               ...prev,
-                              stt: { ...prev.stt, model: e.target.value || null },
+                              stt: { ...prev.stt, model: e.target.value.trim() || null },
                             }))
                           }
                           placeholder="gigaam-v4"
@@ -1521,7 +2178,7 @@ export function SettingsDrawer({
                                   },
                                 }));
                               }}
-                              className="rounded-full px-3 py-1 text-[11.5px] font-medium transition-colors"
+                              className="rounded-full px-3 py-1.5 text-[11.5px] font-medium transition-colors"
                               style={{
                                 backgroundColor: active ? 'var(--accent)' : 'var(--bg-input)',
                                 color: active ? 'var(--accent-fg)' : 'var(--text-secondary)',
@@ -1544,7 +2201,7 @@ export function SettingsDrawer({
                           onChange={(e) =>
                             setDraft((prev) => ({
                               ...prev,
-                              stt: { ...prev.stt, endpoint: e.target.value || null },
+                              stt: { ...prev.stt, endpoint: e.target.value.trim() || null },
                             }))
                           }
                           placeholder="https://api.openai.com/v1"
@@ -1563,7 +2220,7 @@ export function SettingsDrawer({
                             onChange={(e) =>
                               setDraft((prev) => ({
                                 ...prev,
-                                stt: { ...prev.stt, model: e.target.value || null },
+                                stt: { ...prev.stt, model: e.target.value.trim() || null },
                               }))
                             }
                             placeholder="whisper-1"
@@ -1575,21 +2232,38 @@ export function SettingsDrawer({
                           <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
                             API Key
                           </span>
-                          <input
-                            type="password"
-                            value={draft.stt.api_key ?? ''}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              const prov = draft.stt.provider || 'openai';
-                              setSttCloudKeysByProvider((map) => ({ ...map, [prov]: val }));
-                              setDraft((prev) => ({
-                                ...prev,
-                                stt: { ...prev.stt, api_key: val || null },
-                              }));
-                            }}
-                            placeholder="sk-…"
-                            className="font-mono-tabular input-field h-9 px-3 text-xs"
-                          />
+                          <div className="relative flex items-center">
+                            <input
+                              type={showSttApiKey ? 'text' : 'password'}
+                              value={draft.stt.api_key ?? ''}
+                              onChange={(e) => {
+                                const val = e.target.value.trim();
+                                const prov = draft.stt.provider || 'openai';
+                                setSttCloudKeysByProvider((map) => ({ ...map, [prov]: val }));
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  stt: { ...prev.stt, api_key: val || null },
+                                }));
+                              }}
+                              placeholder="sk-…"
+                              autoComplete="off"
+                              className="font-mono-tabular input-field h-9 w-full pr-9 pl-3 text-xs"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowSttApiKey((v) => !v)}
+                              className="absolute right-1.5 inline-grid h-7 w-7 place-items-center rounded border-0 bg-transparent"
+                              style={{ color: 'var(--text-muted)' }}
+                              title={showSttApiKey ? 'Скрыть ключ' : 'Показать ключ'}
+                              aria-label={showSttApiKey ? 'Скрыть ключ' : 'Показать ключ'}
+                            >
+                              {showSttApiKey ? (
+                                <EyeOff className="h-3.5 w-3.5" />
+                              ) : (
+                                <Eye className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </div>
                         </label>
                       </div>
                     </div>
@@ -1608,134 +2282,256 @@ export function SettingsDrawer({
                         boxShadow: 'var(--ring-subtle)',
                       }}
                     >
-                      Глобальная диктовка и плавающий остров доступны в приложении для ПК.
+                      Глобальная диктовка и Dynamic Island работают только в настольном приложении
+                      Callega (Tauri).
                     </div>
                   )}
 
-                  <div className="v2-row-card">
-                    <div>
-                      <div className="text-[13px] font-medium">Диктовка в буфер</div>
-                      <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                        {inTauri
-                          ? 'Глобальная клавиша → распознавание → вставка'
-                          : 'Доступно в приложении для ПК'}
+                  {/* FE-067: Dictation readiness checklist wired to dictationPrereqs & onOpenMicSettings */}
+                  <section
+                    aria-label="Готовность к диктовке"
+                    className="flex flex-col gap-2 rounded-[12px] p-3.5"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      boxShadow: 'var(--ring-subtle), var(--inset-top)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12.5px] font-semibold">Готовность к диктовке</span>
+                      <button
+                        type="button"
+                        disabled={checkingPrereqs}
+                        onClick={() => void handleRecheckPrereqs()}
+                        className="icon-btn h-7 w-7"
+                        title="Проверить готовность"
+                        aria-label="Проверить готовность к диктовке"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${checkingPrereqs ? 'animate-spin' : ''}`}
+                        />
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col gap-1.5 text-[11.5px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5" style={{ backgroundColor: 'var(--bg-panel)' }}>
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            className="v2-dot shrink-0"
+                            style={{
+                              backgroundColor: prereqSttReady
+                                ? 'var(--status-live-dot)'
+                                : 'var(--status-warn-dot)',
+                            }}
+                          />
+                          <span className="font-medium">Модель STT</span>
+                          <span className="truncate" style={{ color: 'var(--text-muted)' }}>
+                            {prereqSttReady
+                              ? activeSttModelName
+                              : dictationPrereqs?.sttDetail || 'Не готова к работе'}
+                          </span>
+                        </div>
+                        {!prereqSttReady && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('speech')}
+                            className="btn-secondary h-7 px-2 text-[11px]"
+                          >
+                            Настроить STT
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5" style={{ backgroundColor: 'var(--bg-panel)' }}>
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            className="v2-dot shrink-0"
+                            style={{
+                              backgroundColor:
+                                prereqMicReady === true
+                                  ? 'var(--status-live-dot)'
+                                  : prereqMicReady === false
+                                    ? 'var(--status-danger-dot)'
+                                    : 'var(--text-muted)',
+                            }}
+                          />
+                          <Mic className="h-3 w-3 shrink-0" style={{ color: 'var(--text-secondary)' }} />
+                          <span className="font-medium">Микрофон</span>
+                          <span className="truncate" style={{ color: 'var(--text-muted)' }}>
+                            {prereqMicReady === true
+                              ? dictationPrereqs?.microphoneName || 'Обнаружен'
+                              : prereqMicReady === false
+                                ? 'Нет доступа или устройство не найдено'
+                                : 'Нажмите обновить для проверки'}
+                          </span>
+                        </div>
+                        {(prereqMicReady === false || inTauri) && (
+                          <button
+                            type="button"
+                            onClick={onOpenMicSettings}
+                            className="btn-secondary h-7 px-2 text-[11px]"
+                          >
+                            Микрофон ОС
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5" style={{ backgroundColor: 'var(--bg-panel)' }}>
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            className="v2-dot shrink-0"
+                            style={{
+                              backgroundColor: prereqHotkeyOk
+                                ? 'var(--status-live-dot)'
+                                : prereqHotkeyConflict
+                                  ? 'var(--status-danger-dot)'
+                                  : 'var(--text-muted)',
+                            }}
+                          />
+                          <span className="font-medium">Глобальная клавиша</span>
+                          <span className="font-mono-tabular" style={{ color: 'var(--text-muted)' }}>
+                            {dictation.accelerator}
+                          </span>
+                        </div>
+                        <span
+                          className="text-[11px]"
+                          style={{
+                            color: prereqHotkeyOk
+                              ? 'var(--status-live-text)'
+                              : prereqHotkeyConflict
+                                ? 'var(--status-danger-text)'
+                                : 'var(--text-muted)',
+                          }}
+                        >
+                          {!inTauri
+                            ? 'Только ПК'
+                            : prereqHotkeyOk
+                              ? 'Активна'
+                              : prereqHotkeyConflict
+                                ? 'Конфликт клавиши'
+                                : 'Выключена'}
+                        </span>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={inTauri && dictation.enabled}
-                      data-checked={inTauri && dictation.enabled ? 'true' : 'false'}
-                      disabled={dictationBusy || !inTauri}
-                      onClick={handleToggleDictation}
-                      className="v2-toggle"
-                      title={!inTauri ? 'Доступно в приложении для ПК' : undefined}
-                      aria-label="Включить диктовку в буфер"
-                    />
-                  </div>
+                  </section>
 
-                  <div className="v2-row-card">
-                    <div>
-                      <div className="text-[13px] font-medium">Горячая клавиша</div>
-                      {!inTauri && (
+                  <div className={`flex flex-col gap-3 ${!inTauri ? 'opacity-60' : ''}`}>
+                    <div className="v2-row-card">
+                      <div>
+                        <div className="text-[13px] font-medium">Диктовка в буфер</div>
                         <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                          Доступно в приложении для ПК
+                          Глобальная клавиша → распознавание → вставка
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={inTauri && dictation.enabled}
+                        data-checked={inTauri && dictation.enabled ? 'true' : 'false'}
+                        disabled={dictationBusy || !inTauri}
+                        onClick={handleToggleDictation}
+                        className="v2-toggle"
+                        aria-label="Включить диктовку в буфер"
+                      />
+                    </div>
+
+                    <div className="v2-row-card">
+                      <div>
+                        <div className="text-[13px] font-medium">Горячая клавиша</div>
+                        <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                          Работает поверх любых окон в системе
+                        </div>
+                      </div>
+                      {capturingHotkey && inTauri ? (
+                        <div
+                          ref={hotkeyBoxRef}
+                          tabIndex={0}
+                          role="textbox"
+                          aria-label="Нажмите сочетание клавиш"
+                          onKeyDown={handleHotkeyCaptureKeyDown}
+                          onBlur={() => setCapturingHotkey(false)}
+                          className="inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-[11.5px]"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            boxShadow: 'var(--ring-strong)',
+                          }}
+                        >
+                          <Keyboard className="h-3.5 w-3.5 animate-pulse" />
+                          <span>Нажмите сочетание…</span>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className="font-mono-tabular rounded-[6px] px-2.5 py-1 text-[11.5px] font-medium"
+                            style={{
+                              backgroundColor: 'var(--bg-input)',
+                              color: 'var(--text-primary)',
+                              boxShadow: 'var(--ring-std)',
+                            }}
+                          >
+                            {dictation.accelerator}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={dictationBusy || !inTauri}
+                            onClick={() => {
+                              setDictationFeedback(null);
+                              setCapturingHotkey(true);
+                            }}
+                            className="icon-btn h-8 w-8"
+                            title="Изменить горячую клавишу"
+                            aria-label="Изменить горячую клавишу"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
                         </div>
                       )}
                     </div>
-                    {capturingHotkey && inTauri ? (
-                      <div
-                        tabIndex={0}
-                        autoFocus
-                        role="textbox"
-                        aria-label="Нажмите сочетание клавиш"
-                        onKeyDown={handleHotkeyCaptureKeyDown}
-                        onBlur={() => setCapturingHotkey(false)}
-                        className="inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[11.5px] outline-none"
-                        style={{
-                          backgroundColor: 'var(--bg-elevated)',
-                          boxShadow: 'var(--ring-strong)',
-                        }}
-                      >
-                        <Keyboard className="h-3.5 w-3.5 animate-pulse" />
-                        <span>Нажмите…</span>
+
+                    <div className="v2-row-card">
+                      <div>
+                        <div className="text-[13px] font-medium">Режим клавиши</div>
+                        <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                          Удерживать во время речи или нажать для старта/стопа
+                        </div>
                       </div>
-                    ) : (
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className="font-mono-tabular rounded-[6px] px-2 py-1 text-[11.5px]"
-                          style={{
-                            backgroundColor: 'var(--bg-input)',
-                            boxShadow: 'var(--ring-std)',
-                            opacity: inTauri ? 1 : 0.5,
-                          }}
-                        >
-                          {dictation.accelerator}
-                        </span>
+                      <div className="v2-seg">
                         <button
                           type="button"
                           disabled={dictationBusy || !inTauri}
-                          onClick={() => {
-                            setDictationFeedback(null);
-                            setCapturingHotkey(true);
-                          }}
-                          className="icon-btn h-7 w-7"
-                          title=
-                            {!inTauri
-                              ? 'Доступно в приложении для ПК'
-                              : 'Изменить горячую клавишу'}
-                          aria-label="Изменить горячую клавишу"
+                          data-active={dictation.mode === 'hold' ? 'true' : 'false'}
+                          onClick={() => handleChangeDictationMode('hold')}
                         >
-                          <Pencil className="h-3.5 w-3.5" />
+                          Держать
+                        </button>
+                        <button
+                          type="button"
+                          disabled={dictationBusy || !inTauri}
+                          data-active={dictation.mode === 'toggle' ? 'true' : 'false'}
+                          onClick={() => handleChangeDictationMode('toggle')}
+                        >
+                          Нажать
                         </button>
                       </div>
-                    )}
-                  </div>
-
-                  <div className="v2-row-card">
-                    <div className="text-[13px] font-medium">Режим клавиши</div>
-                    <div className="v2-seg">
-                      <button
-                        type="button"
-                        disabled={dictationBusy || !inTauri}
-                        title={!inTauri ? 'Доступно в приложении для ПК' : undefined}
-                        data-active={dictation.mode === 'hold' ? 'true' : 'false'}
-                        onClick={() => handleChangeDictationMode('hold')}
-                      >
-                        Держать
-                      </button>
-                      <button
-                        type="button"
-                        disabled={dictationBusy || !inTauri}
-                        title={!inTauri ? 'Доступно в приложении для ПК' : undefined}
-                        data-active={dictation.mode === 'toggle' ? 'true' : 'false'}
-                        onClick={() => handleChangeDictationMode('toggle')}
-                      >
-                        Нажать
-                      </button>
                     </div>
-                  </div>
 
-                  <div className="v2-row-card">
-                    <div>
-                      <div className="text-[13px] font-medium">Автовставка (Ctrl+V)</div>
-                      <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                        {inTauri
-                          ? 'Вставлять текст в активное окно сразу после распознавания'
-                          : 'Доступно в приложении для ПК'}
+                    <div className="v2-row-card">
+                      <div>
+                        <div className="text-[13px] font-medium">Автовставка (Ctrl+V)</div>
+                        <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                          Вставлять текст в активное окно сразу после распознавания
+                        </div>
                       </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={inTauri && Boolean(dictation.autoPaste)}
+                        data-checked={inTauri && dictation.autoPaste ? 'true' : 'false'}
+                        disabled={dictationBusy || !inTauri}
+                        onClick={handleToggleAutoPaste}
+                        className="v2-toggle"
+                        aria-label="Автовставка Ctrl+V"
+                      />
                     </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={inTauri && Boolean(dictation.autoPaste)}
-                      data-checked={inTauri && dictation.autoPaste ? 'true' : 'false'}
-                      disabled={dictationBusy || !inTauri}
-                      title={!inTauri ? 'Доступно в приложении для ПК' : undefined}
-                      onClick={handleToggleAutoPaste}
-                      className="v2-toggle"
-                      aria-label="Автовставка Ctrl+V"
-                    />
                   </div>
 
                   <div className="v2-row-card">
@@ -1757,7 +2553,7 @@ export function SettingsDrawer({
                   </div>
 
                   <div
-                    className="mt-1 flex flex-col gap-2.5 border-t pt-3.5"
+                    className={`mt-1 flex flex-col gap-2.5 border-t pt-3.5 ${!inTauri ? 'opacity-60' : ''}`}
                     style={{ borderColor: 'var(--border-subtle)' }}
                   >
                     <div
@@ -1772,9 +2568,7 @@ export function SettingsDrawer({
                       <div>
                         <div className="text-[13px] font-medium">Dynamic Island поверх окон</div>
                         <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                          {inTauri
-                            ? 'Компактная пилюля ботов и диктовки у верхнего края экрана'
-                            : 'Доступно в приложении для ПК'}
+                          Компактная пилюля ботов и диктовки у верхнего края экрана
                         </div>
                       </div>
                       <button
@@ -1783,7 +2577,6 @@ export function SettingsDrawer({
                         aria-checked={inTauri && islandState.visible}
                         data-checked={inTauri && islandState.visible ? 'true' : 'false'}
                         disabled={islandBusy || !inTauri}
-                        title={!inTauri ? 'Доступно в приложении для ПК' : undefined}
                         onClick={() => void handleToggleIslandVisible()}
                         className="v2-toggle"
                         aria-label="Dynamic Island поверх окон"
@@ -1802,11 +2595,9 @@ export function SettingsDrawer({
                             className="mt-0.5 text-[11.5px]"
                             style={{ color: 'var(--text-muted)' }}
                           >
-                            {!inTauri
-                              ? 'Доступно в приложении для ПК'
-                              : !islandState.capture_exclusion_supported
-                                ? 'Не поддерживается текущей ОС'
-                                : 'Исключает окно острова из демонстрации экрана и записи'}
+                            {inTauri && !islandState.capture_exclusion_supported
+                              ? 'Не поддерживается текущей ОС'
+                              : 'Исключает окно острова из демонстрации экрана и записи'}
                           </div>
                         </div>
                       </div>
@@ -1818,7 +2609,6 @@ export function SettingsDrawer({
                         disabled={
                           islandBusy || !inTauri || !islandState.capture_exclusion_supported
                         }
-                        title={!inTauri ? 'Доступно в приложении для ПК' : undefined}
                         onClick={() => void handleToggleIslandExcludeCapture()}
                         className="v2-toggle"
                         aria-label="Скрывать остров от шаринга экрана"
@@ -1841,17 +2631,14 @@ export function SettingsDrawer({
                       </span>
                     ) : (
                       <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                        {inTauri
-                          ? 'Проверка микрофона и буфера'
-                          : 'Доступно в приложении для ПК'}
+                        Проверка микрофона и буфера обмена
                       </span>
                     )}
                     <button
                       type="button"
                       disabled={!inTauri}
-                      title={!inTauri ? 'Доступно в приложении для ПК' : undefined}
                       onClick={onTryDictation}
-                      className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-[12px]"
+                      className="btn-secondary inline-flex h-9 shrink-0 items-center gap-1.5 px-3 text-[12px]"
                     >
                       <Play className="h-3 w-3" />
                       Попробовать
@@ -1861,21 +2648,21 @@ export function SettingsDrawer({
               )}
 
               {activeTab === 'remote' && (
-                <div className="flex flex-col gap-3.5">
+                <div className="flex min-w-0 flex-col gap-3.5">
                   <div
-                    className="flex flex-col gap-3 rounded-[12px] p-4"
+                    className="flex min-w-0 flex-col gap-3 overflow-hidden rounded-[12px] p-4"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       boxShadow: 'var(--ring-subtle), var(--inset-top)',
                     }}
                   >
                     <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-2.5">
+                      <div className="flex min-w-0 items-center gap-2.5">
                         <Smartphone
                           className="h-4 w-4 shrink-0"
                           style={{ color: 'var(--text-secondary)' }}
                         />
-                        <div>
+                        <div className="min-w-0">
                           <div className="text-[13px] font-medium">
                             Доступ с телефона (Tailscale)
                           </div>
@@ -1888,12 +2675,12 @@ export function SettingsDrawer({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex shrink-0 items-center gap-2">
                         <button
                           type="button"
                           onClick={() => void loadTailscaleStatus()}
                           disabled={tailscaleLoading || tailscaleBusy}
-                          className="icon-btn h-7 w-7"
+                          className="icon-btn h-8 w-8"
                           title="Проверить Tailscale"
                           aria-label="Проверить Tailscale"
                         >
@@ -1906,7 +2693,12 @@ export function SettingsDrawer({
                           role="switch"
                           aria-checked={tailscaleActive}
                           data-checked={tailscaleActive ? 'true' : 'false'}
-                          disabled={tailscaleBusy || tailscaleUnavailable || connectionMode !== 'connected'}
+                          disabled={
+                            tailscaleBusy ||
+                            tailscaleUnavailable ||
+                            connectionMode !== 'connected' ||
+                            isDemoMode
+                          }
                           onClick={() => void handleToggleTailscale()}
                           className="v2-toggle"
                           aria-label="Доступ с телефона (Tailscale)"
@@ -1916,42 +2708,50 @@ export function SettingsDrawer({
 
                     {tailscaleActive && tailscaleStatus?.https_url && (
                       <div
-                        className="flex flex-col gap-3 rounded-[10px] p-3.5"
+                        className="flex min-w-0 flex-col gap-3 overflow-hidden rounded-[10px] p-3.5"
                         style={{
                           backgroundColor: 'var(--bg-panel)',
                           boxShadow: 'var(--ring-subtle)',
                         }}
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
+                        {/* P0-04: min-w-0 + overflow-hidden + truncate so HTTPS URL never breaks out */}
+                        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                           <div
-                            className="font-mono-tabular flex items-center gap-2 text-[12px]"
+                            className="font-mono-tabular flex min-w-0 flex-1 items-center gap-2 overflow-hidden text-[12px]"
                             style={{ color: 'var(--status-live-text)' }}
                           >
                             <span
-                              className="v2-dot"
+                              className="v2-dot shrink-0"
                               style={{ backgroundColor: 'var(--status-live-dot)' }}
                             />
-                            <span className="truncate">{tailscaleStatus.https_url}</span>
-                          </div>
-                          {!tailscaleEnableInfo && (
-                            <button
-                              type="button"
-                              disabled={tailscaleBusy}
-                              onClick={() => void handleRefreshTailscaleToken()}
-                              className="btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-[11px]"
+                            <span
+                              className="min-w-0 flex-1 truncate"
+                              title={tailscaleStatus.https_url}
                             >
-                              <QrCode className="h-3 w-3" />
-                              Показать QR-код
-                            </button>
-                          )}
+                              {tailscaleStatus.https_url}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={tailscaleBusy}
+                            onClick={() => void handleToggleTailscaleQr()}
+                            aria-expanded={tailscaleQrVisible}
+                            className="btn-secondary inline-flex h-8 shrink-0 items-center gap-1.5 px-2.5 text-[11.5px]"
+                          >
+                            <QrCode className="h-3.5 w-3.5" />
+                            {tailscaleQrVisible ? 'Скрыть QR-код' : 'Показать QR-код'}
+                          </button>
                         </div>
 
-                        {tailscaleShareUrl && (
-                          <div className="flex flex-col items-center gap-3 sm:flex-row sm:items-start">
-                            {tailscaleQrMatrix && (
+                        {tailscaleQrVisible && tailscaleShareUrl && (
+                          <div className="flex min-w-0 flex-col items-center gap-3 sm:flex-row sm:items-start">
+                            {tailscaleQrMatrix ? (
                               <div
-                                className="shrink-0 rounded-[10px] bg-white p-2.5"
-                                style={{ boxShadow: 'var(--ring-std)' }}
+                                className="shrink-0 rounded-[10px] border bg-white p-2.5"
+                                style={{
+                                  borderColor: 'var(--border-strong)',
+                                  boxShadow: 'var(--ring-std)',
+                                }}
                               >
                                 <svg
                                   xmlns="http://www.w3.org/2000/svg"
@@ -1966,9 +2766,20 @@ export function SettingsDrawer({
                                   <path d={tailscaleQrPath} fill="#0A0B0D" />
                                 </svg>
                               </div>
+                            ) : (
+                              <div
+                                className="rounded-[10px] px-3 py-2 text-[11.5px]"
+                                style={{
+                                  backgroundColor: 'var(--status-warn-bg)',
+                                  color: 'var(--status-warn-text)',
+                                  boxShadow: '0 0 0 1px var(--status-warn-border)',
+                                }}
+                              >
+                                Ссылка слишком длинная для QR-кода — скопируйте её кнопкой ниже.
+                              </div>
                             )}
 
-                            <div className="flex min-w-0 flex-1 flex-col gap-2">
+                            <div className="flex w-full min-w-0 flex-1 flex-col gap-2">
                               <div
                                 className="text-[11.5px] leading-relaxed"
                                 style={{ color: 'var(--text-secondary)' }}
@@ -1976,13 +2787,14 @@ export function SettingsDrawer({
                                 Отсканируйте QR камерой телефона или вставьте ссылку в Telegram
                                 WebApp / браузер. Доступ работает только внутри вашего Tailnet.
                               </div>
-                              <div className="flex w-full items-center gap-1.5">
+                              <div className="flex w-full min-w-0 items-center gap-1.5">
                                 <input
                                   type="text"
                                   readOnly
                                   value={tailscaleShareUrl}
+                                  title={tailscaleShareUrl}
                                   aria-label="Ссылка Tailscale"
-                                  className="font-mono-tabular input-field h-8 min-w-0 flex-1 px-2.5 text-[11px]"
+                                  className="font-mono-tabular input-field h-8 min-w-0 flex-1 truncate px-2.5 text-[11px]"
                                 />
                                 <button
                                   type="button"
@@ -2004,6 +2816,16 @@ export function SettingsDrawer({
                                       Копировать
                                     </>
                                   )}
+                                </button>
+                              </div>
+                              <div className="flex justify-start">
+                                <button
+                                  type="button"
+                                  disabled={tailscaleBusy}
+                                  onClick={() => void handleRefreshTailscaleToken()}
+                                  className="btn-ghost h-7 px-2 text-[11px]"
+                                >
+                                  Обновить QR-токен
                                 </button>
                               </div>
                             </div>
@@ -2032,16 +2854,17 @@ export function SettingsDrawer({
                   </div>
 
                   <div
-                    className="flex flex-col gap-3 rounded-[12px] p-4"
+                    className="flex min-w-0 flex-col gap-3 overflow-hidden rounded-[12px] p-4"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       boxShadow: 'var(--ring-subtle), var(--inset-top)',
                     }}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
                         <div className="text-[13px] font-medium">
-                          Локальная сеть (Wi-Fi) · QR-код
+                          Локальная сеть (Wi-Fi) ·{' '}
+                          <span className="whitespace-nowrap">QR&#8209;код</span>
                         </div>
                         <div
                           className="mt-0.5 text-[11.5px]"
@@ -2050,15 +2873,36 @@ export function SettingsDrawer({
                           Работает в одной Wi-Fi сети без Tailscale
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => void handleGeneratePairing()}
-                        disabled={pairingBusy}
-                        className="btn-secondary inline-flex h-8 shrink-0 items-center gap-1.5 px-2.5 text-[11.5px]"
-                      >
-                        <QrCode className="h-3.5 w-3.5" />
-                        {pairingBusy ? 'Создаём…' : pairingUrl ? 'Обновить' : 'Показать QR-код'}
-                      </button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {pairingUrl && lanQrVisible && (
+                          <button
+                            type="button"
+                            onClick={() => void handleGeneratePairing()}
+                            disabled={pairingBusy}
+                            className="icon-btn h-8 w-8"
+                            title="Обновить QR-токен"
+                            aria-label="Обновить QR-токен"
+                          >
+                            <RefreshCw
+                              className={`h-3.5 w-3.5 ${pairingBusy ? 'animate-spin' : ''}`}
+                            />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleLanQr()}
+                          disabled={pairingBusy}
+                          aria-expanded={Boolean(pairingUrl && lanQrVisible)}
+                          className="btn-secondary inline-flex h-8 shrink-0 items-center gap-1.5 px-2.5 text-[11.5px]"
+                        >
+                          <QrCode className="h-3.5 w-3.5" />
+                          {pairingBusy
+                            ? 'Создаём…'
+                            : pairingUrl && lanQrVisible
+                              ? 'Скрыть QR-код'
+                              : 'Показать QR-код'}
+                        </button>
+                      </div>
                     </div>
 
                     {pairingError && (
@@ -2067,12 +2911,15 @@ export function SettingsDrawer({
                       </p>
                     )}
 
-                    {pairingUrl && (
-                      <div className="flex flex-col items-center gap-2.5 pt-1">
-                        {lanQrMatrix && (
+                    {pairingUrl && lanQrVisible && (
+                      <div className="flex min-w-0 flex-col items-center gap-2.5 pt-1">
+                        {lanQrMatrix ? (
                           <div
-                            className="rounded-[10px] bg-white p-2.5"
-                            style={{ boxShadow: 'var(--ring-std)' }}
+                            className="rounded-[10px] border bg-white p-2.5"
+                            style={{
+                              borderColor: 'var(--border-strong)',
+                              boxShadow: 'var(--ring-std)',
+                            }}
                           >
                             <svg
                               xmlns="http://www.w3.org/2000/svg"
@@ -2087,19 +2934,31 @@ export function SettingsDrawer({
                               <path d={lanQrPath} fill="#0A0B0D" />
                             </svg>
                           </div>
+                        ) : (
+                          <div
+                            className="rounded-[10px] px-3 py-2 text-[11.5px]"
+                            style={{
+                              backgroundColor: 'var(--status-warn-bg)',
+                              color: 'var(--status-warn-text)',
+                              boxShadow: '0 0 0 1px var(--status-warn-border)',
+                            }}
+                          >
+                            Ссылка слишком длинная для QR-кода — скопируйте её ниже.
+                          </div>
                         )}
-                        <div className="flex w-full items-center gap-1.5">
+                        <div className="flex w-full min-w-0 items-center gap-1.5">
                           <input
                             type="text"
                             readOnly
                             value={pairingUrl}
+                            title={pairingUrl}
                             aria-label="Ссылка LAN подключения"
-                            className="font-mono-tabular input-field h-8 min-w-0 flex-1 px-2.5 text-[11px]"
+                            className="font-mono-tabular input-field h-8 min-w-0 flex-1 truncate px-2.5 text-[11px]"
                           />
                           <button
                             type="button"
                             onClick={() => void handleCopyPairing()}
-                            className="icon-btn h-8 w-8"
+                            className="icon-btn h-8 w-8 shrink-0"
                             title="Копировать ссылку"
                             aria-label="Копировать ссылку"
                           >
@@ -2131,7 +2990,7 @@ export function SettingsDrawer({
               )}
 
               {activeTab === 'system' && (
-                <div className="flex flex-col gap-3">
+                <div className="flex min-w-0 flex-col gap-3">
                   {/* AI-сводка и LLM — видимая настройка с пресетами */}
                   <div
                     className="flex flex-col gap-3 rounded-[12px] p-4"
@@ -2148,7 +3007,7 @@ export function SettingsDrawer({
                         />
                         <div>
                           <div className="text-[13px] font-semibold">
-                            AI-брифинг и LLM API
+                            AI-сводка и LLM API
                           </div>
                           <div
                             className="mt-0.5 text-[11.5px]"
@@ -2166,22 +3025,8 @@ export function SettingsDrawer({
                           color: 'var(--text-secondary)',
                         }}
                       >
-                        <span
-                          className="v2-dot"
-                          style={{
-                            backgroundColor:
-                              Boolean(draft.llm.api_key?.trim()) ||
-                              (draft.llm.endpoint || '').includes('11434') ||
-                              (draft.llm.endpoint || '').includes('127.0.0.1')
-                                ? 'var(--status-live-dot)'
-                                : 'var(--status-warn-dot)',
-                          }}
-                        />
-                        {draft.llm.api_key?.trim()
-                          ? 'Ключ задан'
-                          : (draft.llm.endpoint || '').includes('11434')
-                            ? 'Local Ollama'
-                            : 'Без ключа (локально)'}
+                        <span className="v2-dot" style={{ backgroundColor: llmStatusDot }} />
+                        {llmStatusLabel}
                       </span>
                     </div>
 
@@ -2254,7 +3099,7 @@ export function SettingsDrawer({
                             }))
                           }
                           placeholder="https://api.openai.com/v1"
-                          className="font-mono-tabular input-field h-8 px-2.5 text-xs"
+                          className="font-mono-tabular input-field h-9 px-2.5 text-xs"
                         />
                       </label>
 
@@ -2275,7 +3120,7 @@ export function SettingsDrawer({
                             }))
                           }
                           placeholder="gpt-4o-mini"
-                          className="font-mono-tabular input-field h-8 px-2.5 text-xs"
+                          className="font-mono-tabular input-field h-9 px-2.5 text-xs"
                         />
                       </label>
 
@@ -2303,12 +3148,12 @@ export function SettingsDrawer({
                             }}
                             placeholder="sk-... (для Ollama не нужен)"
                             autoComplete="off"
-                            className="font-mono-tabular input-field h-8 w-full pr-8 pl-2.5 text-xs"
+                            className="font-mono-tabular input-field h-9 w-full pr-9 pl-2.5 text-xs"
                           />
                           <button
                             type="button"
                             onClick={() => setShowLlmApiKey((v) => !v)}
-                            className="absolute right-1.5 inline-grid h-6 w-6 place-items-center rounded border-0 bg-transparent"
+                            className="absolute right-1.5 inline-grid h-7 w-7 place-items-center rounded border-0 bg-transparent"
                             style={{ color: 'var(--text-muted)' }}
                             title={showLlmApiKey ? 'Скрыть ключ' : 'Показать ключ'}
                             aria-label={showLlmApiKey ? 'Скрыть ключ' : 'Показать ключ'}
@@ -2344,6 +3189,7 @@ export function SettingsDrawer({
                     </div>
                   </div>
 
+                  {/* FE-042-SD: Hermes MCP with localized status badges + busy/error state */}
                   <div
                     className="flex flex-col gap-2.5 rounded-[12px] p-3.5"
                     style={{
@@ -2366,12 +3212,15 @@ export function SettingsDrawer({
                       </div>
                       <button
                         type="button"
-                        onClick={() => void onRefreshHermesStatus()}
-                        className="icon-btn h-7 w-7"
+                        disabled={hermesBusy}
+                        onClick={() => void handleRefreshHermes()}
+                        className="icon-btn h-8 w-8"
                         title="Обновить статус Hermes"
                         aria-label="Обновить статус Hermes"
                       >
-                        <RefreshCw className="h-3.5 w-3.5" />
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${hermesBusy ? 'animate-spin' : ''}`}
+                        />
                       </button>
                     </div>
 
@@ -2382,50 +3231,82 @@ export function SettingsDrawer({
                           : 'Hermes CLI не обнаружен')}
                     </div>
 
+                    {hermesError && (
+                      <div
+                        className="rounded-[8px] px-2.5 py-1.5 text-[11.5px]"
+                        style={{
+                          backgroundColor: 'var(--status-danger-bg)',
+                          color: 'var(--status-danger-text)',
+                          boxShadow: '0 0 0 1px var(--status-danger-border)',
+                        }}
+                      >
+                        {hermesError}
+                      </div>
+                    )}
+
                     {activeBindings.length > 0 && (
                       <div className="flex flex-col gap-1.5 pt-1">
-                        {activeBindings.map((b) => (
-                          <div
-                            key={b.id}
-                            className="flex items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5"
-                            style={{ backgroundColor: 'var(--bg-input)' }}
-                          >
-                            <span className="font-mono-tabular min-w-0 truncate text-[11px]">
-                              {b.server_name} ({b.status})
-                            </span>
-                            {confirmRevokeHermesId === b.id ? (
-                              <div className="flex shrink-0 items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setConfirmRevokeHermesId(null);
-                                    void onRevokeHermesBinding(b.id);
+                        {activeBindings.map((b) => {
+                          const visual = hermesBindingStatusVisual(b.status);
+                          return (
+                            <div
+                              key={b.id}
+                              className="flex items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5"
+                              style={{ backgroundColor: 'var(--bg-input)' }}
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span className="font-mono-tabular min-w-0 truncate text-[11px] font-medium">
+                                  {b.server_name}
+                                </span>
+                                <span
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
+                                  style={{
+                                    backgroundColor: visual.bg,
+                                    color: visual.text,
+                                    boxShadow: `0 0 0 1px ${visual.border}`,
                                   }}
-                                  className="btn-danger h-6 px-2 text-[10.5px]"
                                 >
-                                  Отозвать?
-                                </button>
+                                  <span
+                                    className="v2-dot"
+                                    style={{ width: 5, height: 5, backgroundColor: visual.dot }}
+                                  />
+                                  {visual.label}
+                                </span>
+                              </div>
+                              {confirmRevokeHermesId === b.id ? (
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={hermesBusy}
+                                    onClick={() => void handleRevokeHermes(b.id)}
+                                    className="btn-danger h-7 px-2 text-[10.5px]"
+                                  >
+                                    Отозвать?
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={hermesBusy}
+                                    onClick={() => setConfirmRevokeHermesId(null)}
+                                    className="btn-ghost h-7 px-1.5 text-[10.5px]"
+                                  >
+                                    Отмена
+                                  </button>
+                                </div>
+                              ) : (
                                 <button
                                   type="button"
-                                  onClick={() => setConfirmRevokeHermesId(null)}
-                                  className="btn-ghost h-6 px-1.5 text-[10.5px]"
+                                  disabled={hermesBusy}
+                                  onClick={() => setConfirmRevokeHermesId(b.id)}
+                                  className="danger-icon h-7 w-7 shrink-0"
+                                  title="Отозвать привязку"
+                                  aria-label="Отозвать привязку"
                                 >
-                                  Отмена
+                                  <Unlink className="h-3 w-3" />
                                 </button>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmRevokeHermesId(b.id)}
-                                className="danger-icon h-6 w-6"
-                                title="Отозвать привязку"
-                                aria-label="Отозвать привязку"
-                              >
-                                <Unlink className="h-3 w-3" />
-                              </button>
-                            )}
-                          </div>
-                        ))}
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -2436,11 +3317,12 @@ export function SettingsDrawer({
                       <div
                         className="font-mono-tabular mt-0.5 truncate text-[11px]"
                         style={{ color: 'var(--text-muted)' }}
+                        title={daemonUrl}
                       >
-                        {inTauri ? `Служба: ${daemonUrl}` : 'Доступно в приложении для ПК'}
+                        {inTauri ? `Служба: ${daemonUrl}` : 'Открытие папки доступно в приложении для ПК'}
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-1.5">
                       {connectionMode !== 'connected' && (
                         <button
                           type="button"
@@ -2453,7 +3335,6 @@ export function SettingsDrawer({
                       <button
                         type="button"
                         disabled={!inTauri}
-                        title={!inTauri ? 'Доступно в приложении для ПК' : undefined}
                         onClick={() => void handleOpenDataDir()}
                         className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-[11.5px]"
                       >
@@ -2474,37 +3355,35 @@ export function SettingsDrawer({
                       type="button"
                       onClick={() => setAdvancedOpen((v) => !v)}
                       aria-expanded={advancedOpen}
-                      className="flex w-full cursor-pointer items-center justify-between border-0 bg-transparent px-4 py-3 text-left text-[12px]"
+                      className="flex min-h-10 w-full cursor-pointer items-center justify-between border-0 bg-transparent px-4 py-2.5 text-left text-[12.5px] font-medium"
                       style={{ color: 'var(--text-secondary)' }}
                     >
-                      <span>Расширенные (свои порты STT/TTS, Docker-стек)</span>
+                      <span>Расширенные (TTS, локальный стек, MCP и журнал)</span>
                       {advancedOpen ? (
-                        <ChevronDown className="h-3.5 w-3.5" />
+                        <ChevronDown className="h-4 w-4 shrink-0" />
                       ) : (
-                        <ChevronRight className="h-3.5 w-3.5" />
+                        <ChevronRight className="h-4 w-4 shrink-0" />
                       )}
                     </button>
 
                     {advancedOpen && (
                       <div
-                        className="flex flex-col gap-3 border-t p-4 text-xs"
+                        className="flex flex-col gap-3.5 border-t p-4 text-xs"
                         style={{ borderColor: 'var(--border-subtle)' }}
                       >
-                        <label className="flex flex-col gap-1">
-                          <span style={{ color: 'var(--text-muted)' }}>STT Endpoint (ручной)</span>
-                          <input
-                            type="text"
-                            value={draft.stt.endpoint ?? ''}
-                            onChange={(e) =>
-                              setDraft((prev) => ({
-                                ...prev,
-                                stt: { ...prev.stt, endpoint: e.target.value || null },
-                              }))
-                            }
-                            placeholder="http://127.0.0.1:8765"
-                            className="font-mono-tabular input-field h-8 px-2.5 text-xs"
-                          />
-                        </label>
+                        {/* FE-012: Duplicate STT Endpoint removed — configured exclusively in Speech -> Свой сервер */}
+                        <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                          Свой STT-сервер настраивается во вкладке{' '}
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('speech')}
+                            className="underline underline-offset-2"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            «Речь и модели → Свой сервер»
+                          </button>
+                          .
+                        </div>
 
                         <label className="flex flex-col gap-1">
                           <span style={{ color: 'var(--text-muted)' }}>TTS Endpoint</span>
@@ -2514,72 +3393,364 @@ export function SettingsDrawer({
                             onChange={(e) =>
                               setDraft((prev) => ({
                                 ...prev,
-                                tts: { ...prev.tts, endpoint: e.target.value || null },
+                                tts: { ...prev.tts, endpoint: e.target.value.trim() || null },
                               }))
                             }
                             placeholder="http://127.0.0.1:8774"
-                            className="font-mono-tabular input-field h-8 px-2.5 text-xs"
+                            className="font-mono-tabular input-field h-9 px-2.5 text-xs"
                           />
                         </label>
 
-                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                          <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                            Поднять локальный Docker-стек STT + TTS
+                        {/* FE-012: Split local speech install: STT-only (includeTts=false) vs optional +TTS (includeTts=true) */}
+                        <div
+                          className="flex flex-col gap-2 rounded-[10px] p-3"
+                          style={{
+                            backgroundColor: 'var(--bg-panel)',
+                            boxShadow: 'var(--ring-subtle)',
+                          }}
+                        >
+                          <span className="text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                            Локальный Docker-стек речи (опционально для голосовых ботов)
                           </span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={installingTarget !== null || isDemoMode || connectionMode !== 'connected'}
+                              onClick={() => void handleInstallSpeech(false)}
+                              className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-[11.5px]"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              {installingTarget === 'stt'
+                                ? 'Подготовка…'
+                                : 'Подготовить распознавание'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={installingTarget !== null || isDemoMode || connectionMode !== 'connected'}
+                              onClick={() => void handleInstallSpeech(true)}
+                              className="btn-ghost inline-flex h-8 items-center gap-1.5 px-3 text-[11.5px]"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              {installingTarget === 'tts'
+                                ? 'Установка…'
+                                : '+ Голос бота (TTS)'}
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Collapsible MCP snippets & Audit log (replaces deleted orphan HistoryAuditView.tsx) */}
+                        <div
+                          className="overflow-hidden rounded-[10px]"
+                          style={{
+                            backgroundColor: 'var(--bg-panel)',
+                            boxShadow: 'var(--ring-subtle)',
+                          }}
+                        >
                           <button
                             type="button"
-                            disabled={installing}
-                            onClick={() => void handleInstallSpeech(true)}
-                            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-[11.5px]"
+                            onClick={() => setDevToolsOpen((v) => !v)}
+                            aria-expanded={devToolsOpen}
+                            className="flex min-h-9 w-full cursor-pointer items-center justify-between border-0 bg-transparent px-3 py-2 text-left text-[12px] font-medium"
+                            style={{ color: 'var(--text-primary)' }}
                           >
-                            <Download className="h-3.5 w-3.5" />
-                            {installing ? 'Запуск…' : 'Запустить Docker-стек'}
+                            <span className="inline-flex items-center gap-1.5">
+                              <Terminal className="h-3.5 w-3.5" style={{ color: 'var(--text-secondary)' }} />
+                              Подключение MCP и журнал
+                            </span>
+                            {devToolsOpen ? (
+                              <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                            )}
                           </button>
+
+                          {devToolsOpen && (
+                            <div
+                              className="flex flex-col gap-3 border-t p-3"
+                              style={{ borderColor: 'var(--border-subtle)' }}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="v2-seg">
+                                  <button
+                                    type="button"
+                                    data-active={devSubTab === 'mcp' ? 'true' : 'false'}
+                                    onClick={() => setDevSubTab('mcp')}
+                                  >
+                                    MCP-конфиги
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-active={devSubTab === 'audit' ? 'true' : 'false'}
+                                    onClick={() => setDevSubTab('audit')}
+                                  >
+                                    Журнал ({auditEntries.length})
+                                  </button>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={devSubTab === 'mcp' ? mcpLoading : auditLoading}
+                                  onClick={() =>
+                                    void (devSubTab === 'mcp' ? loadMcpData() : loadAuditData())
+                                  }
+                                  className="icon-btn h-7 w-7"
+                                  title="Обновить"
+                                  aria-label="Обновить данные разработчика"
+                                >
+                                  <RefreshCw
+                                    className={`h-3.5 w-3.5 ${
+                                      (devSubTab === 'mcp' ? mcpLoading : auditLoading)
+                                        ? 'animate-spin'
+                                        : ''
+                                    }`}
+                                  />
+                                </button>
+                              </div>
+
+                              {devSubTab === 'mcp' && (
+                                <div className="flex flex-col gap-2.5">
+                                  {mcpError && (
+                                    <div
+                                      className="rounded-[8px] px-2.5 py-2 text-[11.5px]"
+                                      style={{
+                                        backgroundColor: 'var(--status-warn-bg)',
+                                        color: 'var(--status-warn-text)',
+                                      }}
+                                    >
+                                      {mcpError}
+                                    </div>
+                                  )}
+                                  {mcpLoading && !mcpSnippets && (
+                                    <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                                      Загрузка MCP-конфигов…
+                                    </div>
+                                  )}
+                                  {mcpSnippets && (
+                                    <>
+                                      <div
+                                        className="font-mono-tabular truncate text-[11px]"
+                                        style={{ color: 'var(--text-muted)' }}
+                                        title={mcpSnippets.mcp_http_url}
+                                      >
+                                        HTTP MCP: {mcpSnippets.mcp_http_url}
+                                      </div>
+                                      {(
+                                        [
+                                          {
+                                            key: 'hermes',
+                                            title: 'Hermes Agent',
+                                            entry: mcpSnippets.hermes,
+                                          },
+                                          {
+                                            key: 'claude_desktop',
+                                            title: 'Claude Desktop',
+                                            entry: mcpSnippets.claude_desktop,
+                                          },
+                                          {
+                                            key: 'cursor',
+                                            title: 'Cursor',
+                                            entry: mcpSnippets.cursor,
+                                          },
+                                        ] as const
+                                      ).map(({ key, title, entry }) => (
+                                        <div
+                                          key={key}
+                                          className="flex flex-col gap-1.5 rounded-[8px] p-2.5"
+                                          style={{
+                                            backgroundColor: 'var(--bg-surface)',
+                                            boxShadow: 'var(--ring-subtle)',
+                                          }}
+                                        >
+                                          <div className="flex items-center justify-between gap-2">
+                                            <div className="min-w-0">
+                                              <div className="text-[12px] font-semibold">{title}</div>
+                                              <div
+                                                className="font-mono-tabular truncate text-[10.5px]"
+                                                style={{ color: 'var(--text-muted)' }}
+                                                title={entry.target_file}
+                                              >
+                                                {entry.target_file}
+                                              </div>
+                                            </div>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                void handleCopyMcpSnippet(key, entry.snippet)
+                                              }
+                                              className="btn-secondary inline-flex h-7 shrink-0 items-center gap-1 px-2 text-[11px]"
+                                            >
+                                              {copiedMcpKey === key ? (
+                                                <>
+                                                  <Check
+                                                    className="h-3 w-3"
+                                                    style={{ color: 'var(--status-live-dot)' }}
+                                                  />
+                                                  Скопировано
+                                                </>
+                                              ) : (
+                                                <>
+                                                  <Copy className="h-3 w-3" />
+                                                  Копировать
+                                                </>
+                                              )}
+                                            </button>
+                                          </div>
+                                          <pre
+                                            className="font-mono-tabular max-h-32 overflow-auto rounded-[6px] p-2 text-[10.5px] leading-relaxed"
+                                            style={{
+                                              backgroundColor: 'var(--bg-input)',
+                                              color: 'var(--text-secondary)',
+                                            }}
+                                          >
+                                            <code>{entry.snippet}</code>
+                                          </pre>
+                                        </div>
+                                      ))}
+                                    </>
+                                  )}
+                                </div>
+                              )}
+
+                              {devSubTab === 'audit' && (
+                                <div className="flex flex-col gap-1.5">
+                                  {auditError && (
+                                    <div
+                                      className="rounded-[8px] px-2.5 py-2 text-[11.5px]"
+                                      style={{
+                                        backgroundColor: 'var(--status-warn-bg)',
+                                        color: 'var(--status-warn-text)',
+                                      }}
+                                    >
+                                      {auditError}
+                                    </div>
+                                  )}
+                                  {auditLoading && auditEntries.length === 0 ? (
+                                    <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                                      Загрузка журнала…
+                                    </div>
+                                  ) : auditEntries.length === 0 ? (
+                                    <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                                      Записей пока нет.
+                                    </div>
+                                  ) : (
+                                    <div className="flex max-h-56 flex-col gap-1.5 overflow-y-auto">
+                                      {auditEntries.slice(0, 20).map((entry) => (
+                                        <div
+                                          key={entry.id}
+                                          className="flex flex-col gap-0.5 rounded-[8px] px-2.5 py-1.5"
+                                          style={{
+                                            backgroundColor: 'var(--bg-surface)',
+                                            boxShadow: 'var(--ring-subtle)',
+                                          }}
+                                        >
+                                          <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                                            <div className="flex min-w-0 items-center gap-1.5">
+                                              <span
+                                                className="v2-dot shrink-0"
+                                                style={{
+                                                  backgroundColor: auditDotColor(
+                                                    entry.result_status,
+                                                  ),
+                                                }}
+                                              />
+                                              <span className="font-mono-tabular truncate font-medium">
+                                                {entry.action_name || entry.event_type}
+                                              </span>
+                                            </div>
+                                            <span
+                                              className="font-mono-tabular shrink-0 text-[10.5px]"
+                                              style={{ color: 'var(--text-muted)' }}
+                                            >
+                                              {formatAuditTime(entry.created_at)}
+                                            </span>
+                                          </div>
+                                          {(entry.error_message || entry.args_summary_json) && (
+                                            <div
+                                              className="truncate text-[10.5px]"
+                                              style={{
+                                                color: entry.error_message
+                                                  ? 'var(--status-danger-text)'
+                                                  : 'var(--text-muted)',
+                                              }}
+                                              title={entry.error_message || entry.args_summary_json}
+                                            >
+                                              {entry.error_message || entry.args_summary_json}
+                                            </div>
+                                          )}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </div>
                     )}
                   </div>
                 </div>
               )}
-
-              {notice && (
-                <div
-                  role="status"
-                  className="rounded-[8px] px-3 py-2 text-xs"
-                  style={{
-                    backgroundColor:
-                      notice.kind === 'ok' ? 'var(--status-live-bg)' : 'var(--status-danger-bg)',
-                    color:
-                      notice.kind === 'ok'
-                        ? 'var(--status-live-text)'
-                        : 'var(--status-danger-text)',
-                  }}
-                >
-                  {notice.text}
-                </div>
-              )}
             </div>
+
+            {/* FE-043-SD: Notice pinned outside scroll area so it is always visible */}
+            {notice && (
+              <div
+                role="status"
+                className="flex items-center justify-between gap-2 px-3.5 py-2 text-xs sm:px-6"
+                style={{
+                  backgroundColor:
+                    notice.kind === 'ok' ? 'var(--status-live-bg)' : 'var(--status-danger-bg)',
+                  color:
+                    notice.kind === 'ok'
+                      ? 'var(--status-live-text)'
+                      : 'var(--status-danger-text)',
+                  boxShadow: '0 -1px 0 var(--border-subtle)',
+                }}
+              >
+                <span className="min-w-0 flex-1">{notice.text}</span>
+                <button
+                  type="button"
+                  onClick={() => setNotice(null)}
+                  className="inline-grid h-6 w-6 shrink-0 place-items-center rounded-full border-0 bg-transparent"
+                  style={{ color: 'inherit' }}
+                  aria-label="Скрыть уведомление"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
 
             {isConfigDirty && (
               <div
-                className="flex items-center justify-end gap-2 px-6 py-3"
+                className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-3 sm:px-6"
                 style={{ boxShadow: '0 -1px 0 var(--border-subtle)' }}
               >
-                <button
-                  type="button"
-                  onClick={() => setDraft(serviceConfig)}
-                  className="btn-ghost h-8 px-3 text-xs"
-                >
-                  Сбросить
-                </button>
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="btn-primary inline-flex h-8 items-center gap-1.5 px-3.5 text-xs"
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  {saving ? 'Применение…' : 'Применить'}
-                </button>
+                <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                  {isDemoMode
+                    ? 'Демо-режим: сохранение не изменяет службу'
+                    : 'Есть несохранённые изменения'}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraft(serviceConfig);
+                      setConfirmCloseOpen(false);
+                      setExternalConfigChanged(false);
+                    }}
+                    className="btn-ghost h-9 px-3 text-xs sm:h-8"
+                  >
+                    Сбросить
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="btn-primary inline-flex h-9 items-center gap-1.5 px-3.5 text-xs sm:h-8"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    {saving ? 'Применение…' : isDemoMode ? 'Применить (демо)' : 'Применить'}
+                  </button>
+                </div>
               </div>
             )}
           </form>

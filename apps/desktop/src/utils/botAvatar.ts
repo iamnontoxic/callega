@@ -6,7 +6,13 @@ export type BotAvatarShape =
   | 'pulse-grid'
   | 'halo';
 
-export type BotAvatarPhase = 'idle' | 'listening' | 'speaking' | 'thinking' | 'error';
+export type BotAvatarPhase =
+  | 'idle'
+  | 'recording'
+  | 'listening'
+  | 'speaking'
+  | 'thinking'
+  | 'error';
 
 export interface BotAvatarShapeMeta {
   id: BotAvatarShape;
@@ -67,13 +73,20 @@ function isValidShape(value: unknown): value is BotAvatarShape {
   );
 }
 
-export function loadBotAvatarPrefs(): BotAvatarPrefsMap {
-  if (typeof window === 'undefined') return {};
+// ── Module-level cached external store (FE-074-AV) ───────────────
+const EMPTY_PREFS: BotAvatarPrefsMap = Object.freeze({});
+let cachedPrefs: BotAvatarPrefsMap | null = null;
+const storeListeners = new Set<() => void>();
+let windowListenersBound = false;
+let selfDispatching = false;
+
+function readPrefsFromStorage(): BotAvatarPrefsMap {
+  if (typeof window === 'undefined') return EMPTY_PREFS;
   try {
     const raw = window.localStorage.getItem(BOT_AVATAR_STORAGE_KEY);
-    if (!raw) return {};
+    if (!raw) return EMPTY_PREFS;
     const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object') return {};
+    if (!parsed || typeof parsed !== 'object') return EMPTY_PREFS;
     const result: BotAvatarPrefsMap = {};
     for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
       if (!val || typeof val !== 'object') continue;
@@ -85,26 +98,103 @@ export function loadBotAvatarPrefs(): BotAvatarPrefsMap {
         result[key] = entry;
       }
     }
-    return result;
+    return Object.keys(result).length > 0 ? result : EMPTY_PREFS;
   } catch {
-    return {};
+    return EMPTY_PREFS;
   }
 }
 
-function persistBotAvatarPrefs(map: BotAvatarPrefsMap): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(BOT_AVATAR_STORAGE_KEY, JSON.stringify(map));
-    window.dispatchEvent(new CustomEvent(BOT_AVATAR_CHANGE_EVENT));
-  } catch {
-    // ignore storage quota errors
+function notifyStoreListeners(): void {
+  for (const listener of storeListeners) {
+    listener();
   }
+}
+
+function refreshCacheFromStorage(): void {
+  cachedPrefs = readPrefsFromStorage();
+  notifyStoreListeners();
+}
+
+function handleExternalPrefsEvent(): void {
+  if (selfDispatching) return;
+  refreshCacheFromStorage();
+}
+
+function handleStorageEvent(ev: StorageEvent): void {
+  if (ev.key === null || ev.key === BOT_AVATAR_STORAGE_KEY) {
+    refreshCacheFromStorage();
+  }
+}
+
+function ensureWindowListeners(): void {
+  if (windowListenersBound || typeof window === 'undefined') return;
+  window.addEventListener(BOT_AVATAR_CHANGE_EVENT, handleExternalPrefsEvent);
+  window.addEventListener('storage', handleStorageEvent);
+  windowListenersBound = true;
+}
+
+function releaseWindowListeners(): void {
+  if (!windowListenersBound || typeof window === 'undefined') return;
+  window.removeEventListener(BOT_AVATAR_CHANGE_EVENT, handleExternalPrefsEvent);
+  window.removeEventListener('storage', handleStorageEvent);
+  windowListenersBound = false;
+}
+
+export function getBotAvatarPrefsSnapshot(): BotAvatarPrefsMap {
+  if (cachedPrefs === null) {
+    cachedPrefs = readPrefsFromStorage();
+  }
+  return cachedPrefs;
+}
+
+export function getBotAvatarPrefsServerSnapshot(): BotAvatarPrefsMap {
+  return EMPTY_PREFS;
+}
+
+export function subscribeBotAvatarPrefs(listener: () => void): () => void {
+  storeListeners.add(listener);
+  ensureWindowListeners();
+  return () => {
+    storeListeners.delete(listener);
+    if (storeListeners.size === 0) {
+      releaseWindowListeners();
+    }
+  };
+}
+
+export function loadBotAvatarPrefs(): BotAvatarPrefsMap {
+  const snapshot = getBotAvatarPrefsSnapshot();
+  return { ...snapshot };
+}
+
+function persistBotAvatarPrefs(map: BotAvatarPrefsMap): void {
+  const nextSnapshot: BotAvatarPrefsMap =
+    Object.keys(map).length > 0 ? { ...map } : EMPTY_PREFS;
+  cachedPrefs = nextSnapshot;
+
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(BOT_AVATAR_STORAGE_KEY, JSON.stringify(nextSnapshot));
+    } catch {
+      // ignore storage quota errors
+    }
+    selfDispatching = true;
+    try {
+      window.dispatchEvent(new CustomEvent(BOT_AVATAR_CHANGE_EVENT));
+    } catch {
+      // ignore event dispatch errors
+    } finally {
+      selfDispatching = false;
+    }
+  }
+
+  notifyStoreListeners();
 }
 
 export function getBotAvatarOverride(botKey?: string | null): BotAvatarOverride | null {
   const key = (botKey ?? '').trim();
   if (!key) return null;
-  const map = loadBotAvatarPrefs();
+  const map = getBotAvatarPrefsSnapshot();
   return map[key] ?? null;
 }
 
@@ -144,9 +234,11 @@ export function resolveBotAvatarSpec(
   botId?: string | null,
   name?: string | null,
   explicitOverride?: BotAvatarOverride | null,
+  prefsSnapshot?: BotAvatarPrefsMap,
 ): ResolvedBotAvatarSpec {
   const lookupKey = (botId && botId.trim()) || (name && name.trim()) || 'callega-bot';
-  const stored = getBotAvatarOverride(lookupKey);
+  const prefs = prefsSnapshot ?? getBotAvatarPrefsSnapshot();
+  const stored = prefs[lookupKey] ?? null;
   const effectiveOverride = explicitOverride ?? stored;
 
   const seedUsed = (effectiveOverride?.seed || lookupKey).trim().toLowerCase();

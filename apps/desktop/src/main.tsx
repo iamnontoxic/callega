@@ -6,6 +6,24 @@ import { isTauriRuntime } from './api/tauriBridge';
 import { App } from './App';
 import { DynamicIslandView } from './components/DynamicIslandView';
 
+const DARK_THEME_COLOR = '#0A0B0D';
+const LIGHT_THEME_COLOR = '#F6F6F7';
+
+function readSavedTheme(): 'dark' | 'light' {
+  try {
+    return localStorage.getItem('callega_theme') === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
+function syncThemeColorMeta(): void {
+  const meta = document.getElementById('callega-theme-color');
+  if (!meta) return;
+  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+  meta.setAttribute('content', isLight ? LIGHT_THEME_COLOR : DARK_THEME_COLOR);
+}
+
 const isIslandView =
   typeof window !== 'undefined' &&
   new URLSearchParams(window.location.search).get('view') === 'island';
@@ -13,8 +31,19 @@ const isIslandView =
 if (isIslandView) {
   document.documentElement.classList.add('island-body');
   document.body.classList.add('island-body');
-  const savedTheme = localStorage.getItem('callega_theme');
-  document.documentElement.setAttribute('data-theme', savedTheme === 'light' ? 'light' : 'dark');
+  document.documentElement.setAttribute('data-theme', readSavedTheme());
+}
+
+syncThemeColorMeta();
+
+if (!isIslandView && typeof MutationObserver !== 'undefined') {
+  const observer = new MutationObserver(() => {
+    syncThemeColorMeta();
+  });
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-theme'],
+  });
 }
 
 // 1. Consume ?token=<bearer> (and optional ?daemon=<url>) -> localStorage, strip from URL

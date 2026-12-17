@@ -176,6 +176,7 @@ class BotSessionRunner:
         self._context: Any = None
         self._page: Any = None
         self._poll_task: Optional[asyncio.Task[Any]] = None
+        self._last_avatar_push_key: str = ""
         self._is_speaking: bool = False
         self._stopped = False
 
@@ -539,7 +540,11 @@ class BotSessionRunner:
             self._context = await self._browser.new_context(**ctx_kw)
             self._page = await self._context.new_page()
 
-        webrtc_js = self.adapter.build_platform_webrtc_js(self.config.guest_name)
+        webrtc_js = self.adapter.build_platform_webrtc_js(
+            self.config.guest_name,
+            virtual_camera_avatar=bool(self.config.virtual_camera_avatar),
+            bot_language=self.config.language,
+        )
         screen_js = build_screen_capture_js(extra_presenter_selectors=self.adapter.screen_presenter_selectors())
         await self._context.add_init_script(webrtc_js)
         await self._context.add_init_script(screen_js)
@@ -550,6 +555,7 @@ class BotSessionRunner:
             self._page,
             guest_name=self.config.guest_name,
             use_saved_auth=effective_use_saved_auth,
+            enable_camera=bool(self.config.virtual_camera_avatar),
         )
         self.status.lobby_waiting = bool(join_res.get("lobbyWaiting"))
         self.status.in_call = bool(join_res.get("joined"))
@@ -577,6 +583,8 @@ class BotSessionRunner:
         self._context = None
         self._browser = None
         self._pw = None
+        self._last_avatar_push_key = ""
+        self.status.camera_avatar_active = False
 
     def _voice_config(self) -> Optional[VoiceModeConfig]:
         if self._effective_voice is not None:
@@ -660,6 +668,34 @@ class BotSessionRunner:
                     [opts],
                 )
 
+    def _desired_idle_avatar_state(self) -> str:
+        if not self.status.auto_reply or self._latched_stop or self.status.dialogue_standby:
+            return "muted"
+        return "listening"
+
+    async def _push_browser_avatar_state(self, state_name: str, subtitle: str = "", *, force: bool = False) -> None:
+        if self._page is None or self.config is None or not self.config.virtual_camera_avatar:
+            return
+        push_key = f"{state_name}:{subtitle}"
+        if not force and push_key == self._last_avatar_push_key:
+            return
+        self._last_avatar_push_key = push_key
+        for fr in iter_live_frames(self._page):
+            with contextlib.suppress(Exception):
+                await fr.evaluate(
+                    "([st, sub]) => window.__callegaAvatar ? window.__callegaAvatar.setState(st, { subtitle: sub }) : null",
+                    [state_name, subtitle],
+                )
+
+    async def _play_browser_wake_chime(self) -> None:
+        if self._page is None:
+            return
+        for fr in iter_live_frames(self._page):
+            with contextlib.suppress(Exception):
+                await fr.evaluate(
+                    "() => window.__callegaPlayWakeChime ? window.__callegaPlayWakeChime() : null"
+                )
+
     async def _open_browser_mic_gate(self, lease: Optional[FloorLease]) -> None:
         if self._page is None:
             return
@@ -699,6 +735,7 @@ class BotSessionRunner:
             with contextlib.suppress(Exception):
                 await self.adapter.set_mic_muted(self._page, True)
         self._is_speaking = False
+        await self._push_browser_avatar_state(self._desired_idle_avatar_state())
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if emit_barge_in_metrics:
             self.status.last_barge_in_stop_latency_ms = latency_ms
@@ -1070,12 +1107,19 @@ class BotSessionRunner:
                             self.emit_meeting_status()
                             self.emit_ended("remote_ended")
                             break
+                        prev_in = self.status.in_call
                         new_in = bool(probe.get("inCall", self.status.in_call))
                         new_lobby = bool(probe.get("lobbyWaiting", self.status.lobby_waiting))
                         if new_in != self.status.in_call or new_lobby != self.status.lobby_waiting:
                             self.status.in_call = new_in
                             self.status.lobby_waiting = new_lobby
                             self.status.state = "in_call" if new_in else ("lobby" if new_lobby else "joining")
+                            if new_in and not prev_in and self.config is not None and self.config.virtual_camera_avatar:
+                                with contextlib.suppress(Exception):
+                                    self.status.camera_avatar_active = bool(
+                                        await self.adapter.set_camera_enabled(self._page, True)
+                                    )
+                                await self._push_browser_avatar_state(self._desired_idle_avatar_state(), force=True)
                             status_dirty = True
 
                 if status_dirty:
@@ -1145,6 +1189,7 @@ class BotSessionRunner:
             "auto_reply": cmd.auto_reply,
             "dialogue_prompt": cmd.dialogue_prompt or "",
             "tts_voice": profile.voice,
+            "virtual_camera_avatar": bool(cmd.virtual_camera_avatar),
             "sandbox_policy": sandbox.policy,
             "service_config": cmd.service_config,
         }
@@ -1272,6 +1317,13 @@ class BotSessionRunner:
         if not self._dry_run:
             await self._start_browser_if_needed()
             await self._push_browser_voice_tuning()
+            if self.config.virtual_camera_avatar and self._page is not None and self.adapter is not None:
+                if self.status.in_call:
+                    with contextlib.suppress(Exception):
+                        self.status.camera_avatar_active = bool(
+                            await self.adapter.set_camera_enabled(self._page, True)
+                        )
+                await self._push_browser_avatar_state(self._desired_idle_avatar_state())
             if self._page is not None and self._poll_task is None:
                 self._poll_task = asyncio.create_task(self._media_poll_loop())
         self.emit_meeting_status()
@@ -1541,6 +1593,7 @@ class BotSessionRunner:
         self._active_cancel_event = cancel_ev
 
         # Phase 1: Floor intent reservation BEFORE calling LLM
+        await self._push_browser_avatar_state("thinking")
         self.emit_voice_state("waiting_floor", reason="none", turn_id=turn_id)
         intent_kind: FloorIntentKind = decision.intent_kind or "open"
         reservation_id = await self._acquire_floor_intent(
@@ -1551,12 +1604,14 @@ class BotSessionRunner:
         )
         if reservation_id is None:
             self.emit_voice_state("listening", reason="floor_busy", turn_id=turn_id)
+            await self._push_browser_avatar_state(self._desired_idle_avatar_state())
             return
 
         # Phase 2: Streaming LLM -> sentence-level streaming TTS -> WebAudio pipeline
         self.status.dialogue_state = "thinking"
         self.emit_dialogue_state()
         self.emit_voice_state("generating", reason="none", turn_id=turn_id)
+        await self._push_browser_avatar_state("thinking")
 
         loop = asyncio.get_running_loop()
         sentence_q: asyncio.Queue[Optional[tuple[str, str]]] = asyncio.Queue()
@@ -1650,6 +1705,7 @@ class BotSessionRunner:
                     self.status.dialogue_state = "speaking"
                     self.emit_dialogue_state(speech_end_to_first_audio_ms=ttfa_ms)
                     self.emit_voice_state("speaking", reason="none", turn_id=turn_id, speech_end_to_first_audio_ms=ttfa_ms)
+                    await self._push_browser_avatar_state("speaking")
 
                 self.status.tts_backend = tts_backend
                 echo_sigs = compute_echo_signatures(sent_text)
@@ -1731,6 +1787,7 @@ class BotSessionRunner:
         self.emit_dialogue_state()
         final_stage: VoiceStage = "standby" if (self.dialogue.standby or self._latched_stop) else ("listening" if self.status.auto_reply else "idle")
         self.emit_voice_state(final_stage, reason="cancelled" if was_interrupted else "none", turn_id=turn_id)
+        await self._push_browser_avatar_state(self._desired_idle_avatar_state())
 
     async def handle_say(self, cmd: SayCommand) -> None:
         started = time.perf_counter()
@@ -1777,6 +1834,8 @@ class BotSessionRunner:
                     await self.adapter.set_mic_muted(self._page, False)
                     mic_unmuted = True
                 self._is_speaking = True
+                if idx == 0:
+                    await self._push_browser_avatar_state("speaking")
                 echo_sigs = compute_echo_signatures(sent)
                 fence = lease.fence if lease is not None else 0
                 self.emit_speech_progress(
@@ -1822,6 +1881,7 @@ class BotSessionRunner:
                 with contextlib.suppress(Exception):
                     await self.adapter.set_mic_muted(self._page, True)
             self._is_speaking = False
+            await self._push_browser_avatar_state(self._desired_idle_avatar_state())
             await self._release_floor_lease(lease, "interrupted" if was_interrupted else "completed")
             if self._active_cancel_event is cancel_ev:
                 self._active_cancel_event = None
@@ -1871,6 +1931,7 @@ class BotSessionRunner:
         else:
             self.status.dialogue_state = "listening"
         self.emit_dialogue_state()
+        await self._push_browser_avatar_state(self._desired_idle_avatar_state())
         dur_ms = int((time.perf_counter() - started) * 1000)
         self.emit_command_result(request_id=cmd.request_id, ok=True, duration_ms=dur_ms)
 
@@ -1960,6 +2021,7 @@ class BotSessionRunner:
             await self._cancel_active_speech("configure_voice")
         self.status.dialogue_state = "standby" if self._latched_stop else ("listening" if self.status.auto_reply else "idle")
         await self._push_browser_voice_tuning()
+        await self._push_browser_avatar_state(self._desired_idle_avatar_state())
         self.emit_dialogue_state()
         stage: VoiceStage = "standby" if self._latched_stop else ("listening" if self.status.auto_reply else "idle")
         reason: VoiceReason = "paused" if self._latched_stop else ("none" if self.status.auto_reply else "voice_disabled")
@@ -1999,6 +2061,7 @@ class BotSessionRunner:
         latency_ms = await self._cancel_active_speech(cmd.reason or "voice_stop", emit_barge_in_metrics=True)
         await self._release_floor_lease(self._active_lease, cmd.reason or "voice_stop")
         self.status.dialogue_state = "standby"
+        await self._push_browser_avatar_state(self._desired_idle_avatar_state())
         self.emit_dialogue_state(barge_in_stop_latency_ms=int(round(latency_ms)))
         self.emit_voice_state("standby", reason="paused", request_id=cmd.request_id, include_effective=True)
         dur_ms = int((time.perf_counter() - started) * 1000)

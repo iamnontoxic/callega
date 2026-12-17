@@ -115,6 +115,9 @@ pub struct BotProfile {
     /// Barge-in (перебивание) разрешён.
     #[serde(default = "default_true")]
     pub barge_in_enabled: bool,
+    /// Виртуальный анимированный аватар камеры в звонке (driverless Canvas2D stream).
+    #[serde(default = "default_true")]
+    pub virtual_camera_avatar: bool,
     /// Политика песочницы бота.
     #[serde(default)]
     pub sandbox: SandboxPolicy,
@@ -154,6 +157,7 @@ impl BotProfile {
             response_style: voice_config.speech.style,
             voice_enabled: voice_config.output_enabled,
             barge_in_enabled: voice_config.barge_in.enabled,
+            virtual_camera_avatar: true,
             sandbox: SandboxPolicy::default(),
             llm_endpoint: None,
             tts_voice: None,
@@ -294,6 +298,7 @@ mod tests {
             response_style: ResponseStyle::ConciseDialogue,
             voice_enabled: true,
             barge_in_enabled: true,
+            virtual_camera_avatar: true,
             sandbox: SandboxPolicy::default(),
             llm_endpoint: Some("http://127.0.0.1:8000/v1".to_string()),
             tts_voice: Some("ru_m5".to_string()),
@@ -306,12 +311,19 @@ mod tests {
         assert!(json.contains("\"display_name\""));
         assert!(json.contains("\"response_style\":\"concise_dialogue\""));
         assert!(json.contains("\"barge_in_enabled\""));
+        assert!(json.contains("\"virtual_camera_avatar\":true"));
         assert!(json.contains("\"tts_voice\""));
+
+        let mut camera_off = profile.clone();
+        camera_off.virtual_camera_avatar = false;
+        let back = round_trip(&camera_off);
+        assert!(!back.virtual_camera_avatar);
+        assert_eq!(back, camera_off);
     }
 
     #[test]
     fn bot_profile_minimal_json_gets_strict_defaults() {
-        // Только обязательные поля — всё остальное заполняется строгими дефолтами.
+        // Только обязательные поля (legacy JSON без virtual_camera_avatar) — всё остальное заполняется дефолтами.
         let profile: BotProfile = serde_json::from_value(serde_json::json!({
             "id": "bot_1",
             "name": "scribe",
@@ -323,6 +335,7 @@ mod tests {
         assert_eq!(profile.response_style, ResponseStyle::ConciseDialogue);
         assert!(profile.voice_enabled);
         assert!(profile.barge_in_enabled);
+        assert!(profile.virtual_camera_avatar);
         assert!(profile.instructions.is_empty());
         assert_eq!(profile.sandbox, SandboxPolicy::default());
         assert!(profile.sandbox.is_strict());
@@ -334,6 +347,7 @@ mod tests {
     fn bot_profile_default_constructors_are_strict() {
         for profile in [BotProfile::hermes_connected_default(), BotProfile::built_in_default()] {
             assert!(profile.id.starts_with("bot_"));
+            assert!(profile.virtual_camera_avatar);
             assert!(profile.sandbox.is_strict());
             assert_eq!(profile.sandbox.allowed_tools, DEFAULT_SANDBOX_TOOLS);
         }

@@ -1,4 +1,4 @@
-interface CallegaLogoProps {
+export interface CallegaLogoProps {
   className?: string;
   decorative?: boolean;
 }
@@ -9,6 +9,7 @@ export function CallegaLogo({ className = 'h-5 w-auto', decorative = true }: Cal
       xmlns="http://www.w3.org/2000/svg"
       viewBox="0 0 432 254"
       fill="none"
+      focusable="false"
       className={className}
       role={decorative ? undefined : 'img'}
       aria-hidden={decorative ? true : undefined}

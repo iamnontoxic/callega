@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Plus, Shuffle, Sparkles, X } from 'lucide-react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
+import { Plus, Shuffle, Sparkles, Video, X } from 'lucide-react';
 import { CallegaApiError } from '../api/client';
 import type {
   BotMode,
@@ -16,15 +16,24 @@ import {
   setBotAvatarOverride,
   type BotAvatarShape,
 } from '../utils/botAvatar';
+import { useFocusTrap } from '../utils/useFocusTrap';
 import {
   buildVoiceConfigFromPreset,
+  collapseWhitespace,
   formatConflictError,
+  normalizeWakePhrase,
   presetLabel,
+  suggestWakePhrase,
+  validateSingleWakePhrase,
   validateVoiceConfig,
 } from '../utils/voicePresets';
 import { BotAvatar } from './BotAvatar';
 
 type ArchetypeId = 'secretary' | 'techlead' | 'product' | 'hermes_mcp' | 'custom';
+
+type CreatedBotProfile = BotProfile & {
+  virtual_camera_avatar?: boolean;
+};
 
 interface BotArchetypePreset {
   id: ArchetypeId;
@@ -54,7 +63,7 @@ const BOT_ARCHETYPES: BotArchetypePreset[] = [
         displayName: 'Протоколист',
         slug: 'protokolist',
         instructions:
-          'Внимательно слушай созвон и фиксируй решения, дедлайны и ответственных. Отвечай голосом только по прямой команде.',
+          'Внимательно слушай созвон и фиксируй решения, дедлайны и ответственных. Отвечай голосом только по прямому обращению.',
         wakePhrases: ['Протоколист', 'Секретарь'],
       },
       {
@@ -92,14 +101,14 @@ const BOT_ARCHETYPES: BotArchetypePreset[] = [
         displayName: 'Архитектор',
         slug: 'arhitektor',
         instructions:
-          'Оценивай технические решения на простоту, отказоустойчивость и стоимость поддержки. Говори ёмко и без markdown.',
+          'Оценивай технические решения на простоту, отказоустойчивость и стоимость поддержки. Говори ёмко и естественной устной речью.',
         wakePhrases: ['Архитектор', 'Система'],
       },
       {
         displayName: 'Ревьюер',
         slug: 'revyuer',
         instructions:
-          'Отслеживай регрессии, несогласованные интерфейсы и незакрытые edge-cases во время инженерных синкапов.',
+          'Отслеживай регрессии, несогласованные интерфейсы и пограничные сценарии во время технических обсуждений.',
         wakePhrases: ['Ревьюер', 'Техлид'],
       },
     ],
@@ -107,7 +116,7 @@ const BOT_ARCHETYPES: BotArchetypePreset[] = [
   {
     id: 'product',
     label: 'Продакт-аналитик',
-    shortDesc: 'Следит за метриками, скоупом и гипотезами',
+    shortDesc: 'Следит за метриками, объёмом задач и гипотезами',
     mode: 'callega_built_in',
     voicePreset: 'on_call',
     defaultShape: 'pulse-grid',
@@ -116,22 +125,22 @@ const BOT_ARCHETYPES: BotArchetypePreset[] = [
         displayName: 'Продакт',
         slug: 'prodakt',
         instructions:
-          'Фиксируй пользовательскую ценность, критерии приёмки и метрики успеха. Уточняй скоуп короткими вопросами.',
+          'Фиксируй пользовательскую ценность, критерии приёмки и метрики успеха. Уточняй границы задач короткими вопросами.',
         wakePhrases: ['Продакт', 'Аналитик'],
       },
       {
-        displayName: 'Скоуп-лид',
-        slug: 'skoup-lid',
+        displayName: 'Аналитик продукта',
+        slug: 'analitik-produkta',
         instructions:
-          'Отделяй MVP от идей на будущее, фиксируй гипотезы и критерии релиза в 1–2 устных фразах.',
-        wakePhrases: ['Продакт', 'Скоуп'],
+          'Отделяй текущие задачи релиза от идей на будущее, фиксируй гипотезы и критерии готовности в 1–2 устных фразах.',
+        wakePhrases: ['Продакт', 'Аналитик продукта'],
       },
     ],
   },
   {
     id: 'hermes_mcp',
     label: 'Hermes MCP-агент',
-    shortDesc: 'Передаёт транскрипт и слайды во внешний Hermes',
+    shortDesc: 'Передаёт расшифровку и слайды во внешний Hermes',
     mode: 'hermes_connected',
     voicePreset: 'quiet_secretary',
     defaultShape: 'constellation',
@@ -140,14 +149,14 @@ const BOT_ARCHETYPES: BotArchetypePreset[] = [
         displayName: 'Hermes MCP',
         slug: 'hermes-mcp',
         instructions:
-          'Передавай чистый транскрипт и кадры демонстрации экрана агенту Hermes через MCP. Озвучивай только подтверждённые команды.',
+          'Передавай чистую расшифровку и кадры демонстрации экрана агенту Hermes. Озвучивай только подтверждённые реплики.',
         wakePhrases: ['Гермес', 'Hermes'],
       },
       {
         displayName: 'Hermes Наблюдатель',
         slug: 'hermes-nablyudatel',
         instructions:
-          'Синхронизируй живой контекст встречи и ключевые слайды с локальным агентом Hermes в режиме реального времени.',
+          'Синхронизируй живой контекст встречи и ключевые слайды с локальным агентом Hermes в реальном времени.',
         wakePhrases: ['Гермес', 'Наблюдатель'],
       },
     ],
@@ -155,7 +164,7 @@ const BOT_ARCHETYPES: BotArchetypePreset[] = [
   {
     id: 'custom',
     label: 'Свой бот',
-    shortDesc: 'Чистый профиль с индивидуальным образом',
+    shortDesc: 'Чистый профиль с индивидуальным образом и ролью',
     mode: 'callega_built_in',
     voicePreset: 'on_call',
     defaultShape: 'halo',
@@ -164,7 +173,7 @@ const BOT_ARCHETYPES: BotArchetypePreset[] = [
         displayName: 'Переводчик',
         slug: 'perevodchik',
         instructions:
-          'Отвечай кратко (1–2 предложения) естественной устной речью без списков и markdown. Помогай команде держать фокус.',
+          'Отвечай кратко (1–2 предложения) естественной устной речью без списков. Помогай команде держать фокус.',
         wakePhrases: ['Переводчик', 'Аналитик'],
       },
       {
@@ -217,7 +226,7 @@ function generateClientBotId(slug: string): string {
   return `bot_${safe}_${Date.now().toString(36).slice(-4)}${rand}`;
 }
 
-interface BotCreatorModalProps {
+export interface BotCreatorModalProps {
   open: boolean;
   existingProfiles?: BotProfileItem[];
   voicePresets: VoicePresetDescriptor[];
@@ -229,6 +238,7 @@ interface BotCreatorModalProps {
     ifMatch?: number | string | null,
   ) => Promise<void>;
   onCreated?: (profile: BotProfile) => void;
+  returnFocusTo?: RefObject<HTMLElement | null>;
 }
 
 export function BotCreatorModal({
@@ -239,7 +249,12 @@ export function BotCreatorModal({
   onClose,
   onSaveProfile,
   onCreated,
+  returnFocusTo,
 }: BotCreatorModalProps) {
+  const uid = useId();
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const submittingRef = useRef(false);
+
   const [genArchetypeId, setGenArchetypeId] = useState<ArchetypeId>('secretary');
   const [genVariantIdx, setGenVariantIdx] = useState(0);
   const [genShape, setGenShape] = useState<BotAvatarShape>('orb');
@@ -251,24 +266,25 @@ export function BotCreatorModal({
   const [genWakePhrases, setGenWakePhrases] = useState<string[]>(
     BOT_ARCHETYPES[0].variants[0].wakePhrases,
   );
+  const [genVirtualCameraAvatar, setGenVirtualCameraAvatar] = useState(true);
+
   const [nameEdited, setNameEdited] = useState(false);
   const [instructionsEdited, setInstructionsEdited] = useState(false);
+  const [wakePhrasesEdited, setWakePhrasesEdited] = useState(false);
+  const [newWakePhrase, setNewWakePhrase] = useState('');
+  const [wakePhraseError, setWakePhraseError] = useState<string | null>(null);
   const [nameInvalid, setNameInvalid] = useState(false);
   const [genSaving, setGenSaving] = useState(false);
   const [genError, setGenError] = useState<string | null>(null);
 
-  const prevOpenRef = useRef(false);
-  const onCloseRef = useRef(onClose);
-  useEffect(() => {
-    onCloseRef.current = onClose;
-  }, [onClose]);
+  const [prevOpen, setPrevOpen] = useState(false);
 
   const selectedArchetype = useMemo(
     () => BOT_ARCHETYPES.find((a) => a.id === genArchetypeId) ?? BOT_ARCHETYPES[0],
     [genArchetypeId],
   );
 
-  const applyArchetype = (archetypeId: ArchetypeId, variantIndex = 0) => {
+  const applyArchetype = useCallback((archetypeId: ArchetypeId, variantIndex = 0) => {
     const arch = BOT_ARCHETYPES.find((a) => a.id === archetypeId) ?? BOT_ARCHETYPES[0];
     const variant = arch.variants[variantIndex % arch.variants.length];
     setGenArchetypeId(arch.id);
@@ -278,30 +294,43 @@ export function BotCreatorModal({
     setGenDisplayName(variant.displayName);
     setGenInstructions(variant.instructions);
     setGenWakePhrases(variant.wakePhrases);
+    setGenVirtualCameraAvatar(true);
     setNameEdited(false);
     setInstructionsEdited(false);
+    setWakePhrasesEdited(false);
+    setNewWakePhrase('');
+    setWakePhraseError(null);
     setNameInvalid(false);
     setGenError(null);
-  };
+  }, []);
 
-  useEffect(() => {
-    const wasOpen = prevOpenRef.current;
-    prevOpenRef.current = open;
-    if (!open) return;
-    if (!wasOpen) {
+  // Reset wizard state via state comparison (StrictMode-safe) when opening.
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open) {
       applyArchetype('secretary', 0);
     }
+  }
+
+  useEffect(() => {
+    submittingRef.current = false;
+  }, [open]);
+
+  const handleRequestClose = useCallback(() => {
+    if (genSaving || submittingRef.current) return;
+    onClose();
+  }, [genSaving, onClose]);
+
+  useFocusTrap(dialogRef, Boolean(open), {
+    onClose: handleRequestClose,
+    returnFocusTo,
+  });
+
+  useEffect(() => {
+    if (!open) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onCloseRef.current();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
     return () => {
-      document.removeEventListener('keydown', onKeyDown);
       document.body.style.overflow = prevOverflow;
     };
   }, [open]);
@@ -309,6 +338,7 @@ export function BotCreatorModal({
   if (!open) return null;
 
   const handleGeneratePersona = () => {
+    if (genSaving) return;
     setGenShape(pickRandomAvatarShape(genShape));
     setGenSeed(generateRandomAvatarSeed());
     if (!nameEdited || !instructionsEdited) {
@@ -317,29 +347,118 @@ export function BotCreatorModal({
       setGenVariantIdx(nextIdx);
       if (!nameEdited) {
         setGenDisplayName(variant.displayName);
-        setGenWakePhrases(variant.wakePhrases);
+        if (!wakePhrasesEdited) {
+          setGenWakePhrases(variant.wakePhrases);
+        }
       }
       if (!instructionsEdited) {
         setGenInstructions(variant.instructions);
       }
     }
     setNameInvalid(false);
+    setWakePhraseError(null);
     setGenError(null);
+  };
+
+  const handleDisplayNameChange = (nextVal: string) => {
+    setGenDisplayName(nextVal);
+    setNameEdited(true);
+    if (nameInvalid && nextVal.trim()) setNameInvalid(false);
+    if (genError) setGenError(null);
+    if (!wakePhrasesEdited) {
+      const variant = selectedArchetype.variants[genVariantIdx % selectedArchetype.variants.length];
+      const suggested = suggestWakePhrase(nextVal);
+      if (suggested) {
+        const suggestedNorm = normalizeWakePhrase(suggested);
+        const rest = variant.wakePhrases.filter(
+          (p) => normalizeWakePhrase(p) !== suggestedNorm,
+        );
+        setGenWakePhrases([suggested, ...rest].slice(0, 4));
+      }
+    }
+  };
+
+  const handleAddWakePhrase = () => {
+    if (genWakePhrases.length >= 8) {
+      setWakePhraseError('Можно добавить не более 8 фраз обращения.');
+      return;
+    }
+    const err = validateSingleWakePhrase(newWakePhrase, genWakePhrases);
+    if (err) {
+      setWakePhraseError(err.message);
+      return;
+    }
+    const cleaned = collapseWhitespace(newWakePhrase);
+    setGenWakePhrases((prev) => [...prev, cleaned]);
+    setWakePhrasesEdited(true);
+    setNewWakePhrase('');
+    setWakePhraseError(null);
+    setGenError(null);
+  };
+
+  const handleRemoveWakePhrase = (idx: number) => {
+    setGenWakePhrases((prev) => prev.filter((_, i) => i !== idx));
+    setWakePhrasesEdited(true);
+    setWakePhraseError(null);
   };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (genSaving || submittingRef.current) return;
+
     const trimmedName = genDisplayName.trim();
     if (!trimmedName) {
       setNameInvalid(true);
-      setGenError('Укажите имя бота.');
+      setGenError('Укажите имя бота на встрече.');
       return;
     }
     setNameInvalid(false);
+
+    // Validate any pending wake phrase typed into the input box before submitting.
+    let effectiveWakePhrases = [...genWakePhrases];
+    if (newWakePhrase.trim()) {
+      if (effectiveWakePhrases.length >= 8) {
+        setWakePhraseError('Можно добавить не более 8 фраз обращения.');
+        setGenError('Можно добавить не более 8 фраз обращения.');
+        return;
+      }
+      const pendingErr = validateSingleWakePhrase(newWakePhrase, effectiveWakePhrases);
+      if (pendingErr) {
+        setWakePhraseError(pendingErr.message);
+        setGenError(pendingErr.message);
+        return;
+      }
+      effectiveWakePhrases = [...effectiveWakePhrases, collapseWhitespace(newWakePhrase)];
+    }
+
+    // Validate every configured wake phrase against forbidden homonyms and duplicates.
+    for (let i = 0; i < effectiveWakePhrases.length; i += 1) {
+      const phraseErr = validateSingleWakePhrase(
+        effectiveWakePhrases[i],
+        effectiveWakePhrases,
+        i,
+      );
+      if (phraseErr) {
+        setWakePhraseError(phraseErr.message);
+        setGenError(phraseErr.message);
+        return;
+      }
+    }
+
+    // If user cleared wake phrases on an 'on_call' bot and gave a forbidden homonym display name, catch it clearly.
+    if (selectedArchetype.voicePreset === 'on_call' && effectiveWakePhrases.length === 0) {
+      const nameAsWakeErr = validateSingleWakePhrase(trimmedName, []);
+      if (nameAsWakeErr) {
+        setWakePhraseError(nameAsWakeErr.message);
+        setGenError(nameAsWakeErr.message);
+        return;
+      }
+    }
+
     const variant = selectedArchetype.variants[genVariantIdx % selectedArchetype.variants.length];
     const voiceConfig = buildVoiceConfigFromPreset(
       selectedArchetype.voicePreset,
-      genWakePhrases,
+      effectiveWakePhrases,
       trimmedName,
       voicePresets,
     );
@@ -348,12 +467,15 @@ export function BotCreatorModal({
       setGenError(voiceErrors[0].message);
       return;
     }
+
+    submittingRef.current = true;
     setGenSaving(true);
     setGenError(null);
+    setWakePhraseError(null);
     try {
       const slug = buildUniqueSlug(trimmedName, existingProfiles);
       const newId = generateClientBotId(slug);
-      const profile: BotProfile = {
+      const profile: CreatedBotProfile = {
         id: newId,
         name: slug,
         mode: selectedArchetype.mode,
@@ -362,6 +484,7 @@ export function BotCreatorModal({
         response_style: 'concise_dialogue',
         voice_enabled: voiceConfig.output_enabled,
         barge_in_enabled: voiceConfig.barge_in.enabled,
+        virtual_camera_avatar: genVirtualCameraAvatar,
         sandbox: {
           isolated_to_config_dir: true,
           allowed_tools: ['meeting_read', 'meeting_say', 'screen_read', 'summary_create'],
@@ -374,8 +497,8 @@ export function BotCreatorModal({
         voice_config: voiceConfig,
         profile_revision: 1,
       };
-      setBotAvatarOverride(newId, { shape: genShape, seed: genSeed });
       await onSaveProfile(profile, true);
+      setBotAvatarOverride(newId, { shape: genShape, seed: genSeed });
       onCreated?.(profile);
       onClose();
     } catch (err) {
@@ -387,11 +510,10 @@ export function BotCreatorModal({
             : formatConflictError(err.code, err.message),
         );
       } else {
-        setGenError(
-          err instanceof Error ? err.message : 'Не удалось создать бота',
-        );
+        setGenError(err instanceof Error ? err.message : 'Не удалось создать бота');
       }
     } finally {
+      submittingRef.current = false;
       setGenSaving(false);
     }
   };
@@ -401,39 +523,41 @@ export function BotCreatorModal({
       className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4"
       style={{ backgroundColor: 'var(--backdrop-color)' }}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) handleRequestClose();
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="bot-creator-title"
-        className="flex max-h-[92vh] w-full max-w-[600px] flex-col overflow-hidden rounded-[18px]"
+        tabIndex={-1}
+        className="flex max-h-[92dvh] w-full max-w-[600px] flex-col overflow-hidden rounded-[18px]"
         style={{
           backgroundColor: 'var(--bg-panel)',
           boxShadow: 'var(--ring-std), var(--shadow-drawer)',
         }}
       >
         <div
-          className="flex items-center justify-between gap-2 px-5 py-4"
+          className="flex shrink-0 items-center justify-between gap-2 px-4 py-3.5 sm:px-5 sm:py-4"
           style={{ boxShadow: '0 1px 0 var(--border-subtle)' }}
         >
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4" style={{ color: 'var(--text-secondary)' }} />
             <h2
               id="bot-creator-title"
-              className="text-[14.5px] font-semibold"
+              className="text-[15px] font-semibold"
               style={{ letterSpacing: '-0.015em' }}
             >
               Новый бот
             </h2>
             {isOfflineDemo && (
               <span
-                className="rounded-full px-2 py-0.5 text-[10.5px]"
+                className="rounded-full border px-2 py-0.5 text-[12px]"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
-                  color: 'var(--text-muted)',
-                  boxShadow: 'var(--ring-subtle)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-secondary)',
                 }}
               >
                 локально
@@ -442,11 +566,12 @@ export function BotCreatorModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
-            className="icon-btn h-7 w-7"
-            aria-label="Закрыть генератор"
+            disabled={genSaving}
+            onClick={handleRequestClose}
+            className="icon-btn h-9 w-9"
+            aria-label="Закрыть окно создания бота"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-4 w-4" />
           </button>
         </div>
 
@@ -456,7 +581,7 @@ export function BotCreatorModal({
         >
           <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4 sm:p-5">
             <div className="flex shrink-0 flex-col gap-2">
-              <span className="text-[11.5px] font-medium" style={{ color: 'var(--text-muted)' }}>
+              <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
                 Выберите роль бота
               </span>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -466,26 +591,28 @@ export function BotCreatorModal({
                     <button
                       key={arch.id}
                       type="button"
+                      disabled={genSaving}
+                      aria-pressed={selected}
                       onClick={() => applyArchetype(arch.id, 0)}
-                      className="flex items-center gap-3 rounded-[11px] px-3 py-2.5 text-left transition-colors"
+                      className="flex items-start gap-3 rounded-[11px] border px-3 py-2.5 text-left transition-colors"
                       style={{
-                        backgroundColor: selected ? 'var(--bg-elevated)' : 'var(--bg-surface)',
-                        boxShadow: selected ? 'var(--ring-strong)' : 'var(--ring-subtle)',
+                        backgroundColor: selected ? 'var(--bg-active)' : 'var(--bg-surface)',
+                        borderColor: selected ? 'var(--border-accent)' : 'var(--border-subtle)',
                       }}
                     >
                       <BotAvatar
                         botId={`arch-${arch.id}`}
                         name={arch.label}
                         shape={arch.defaultShape}
-                        size={32}
+                        size={34}
                         framed
                         phase={selected ? 'listening' : 'idle'}
                       />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-[12.5px] font-medium">{arch.label}</div>
+                        <div className="truncate text-[13px] font-semibold">{arch.label}</div>
                         <div
-                          className="truncate text-[11px]"
-                          style={{ color: 'var(--text-muted)' }}
+                          className="mt-0.5 line-clamp-2 text-[12px] leading-snug"
+                          style={{ color: 'var(--text-secondary)' }}
                         >
                           {arch.shortDesc}
                         </div>
@@ -497,30 +624,30 @@ export function BotCreatorModal({
             </div>
 
             <div
-              className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-[12px] p-3.5"
+              className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-[12px] border p-3.5"
               style={{
                 backgroundColor: 'var(--bg-surface)',
-                boxShadow: 'var(--ring-subtle), var(--inset-top)',
+                borderColor: 'var(--border-subtle)',
               }}
             >
-              <div className="flex items-center gap-3.5">
+              <div className="flex min-w-0 items-center gap-3.5">
                 <BotAvatar
                   botId="generator-preview"
                   name={genDisplayName}
                   shape={genShape}
                   seed={genSeed}
-                  size={54}
+                  size={52}
                   framed
                   phase="listening"
                   showStatusDot
                 />
-                <div>
-                  <div className="text-[13.5px] font-semibold">
+                <div className="min-w-0">
+                  <div className="truncate text-[14px] font-semibold">
                     {genDisplayName || 'Новый бот'}
                   </div>
                   <div
-                    className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]"
-                    style={{ color: 'var(--text-muted)' }}
+                    className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[12px]"
+                    style={{ color: 'var(--text-secondary)' }}
                   >
                     <span>{avatarShapeMeta(genShape).label}</span>
                     <span>·</span>
@@ -535,56 +662,87 @@ export function BotCreatorModal({
 
               <button
                 type="button"
+                disabled={genSaving}
                 onClick={handleGeneratePersona}
-                className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-[12px]"
+                className="btn-secondary inline-flex h-9 items-center gap-1.5 px-3 text-xs"
               >
                 <Shuffle className="h-3.5 w-3.5" />
                 Сгенерировать образ
               </button>
             </div>
 
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5 py-0.5">
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               {BOT_AVATAR_SHAPES.map((s) => {
                 const active = s.id === genShape;
                 return (
                   <button
                     key={s.id}
                     type="button"
+                    disabled={genSaving}
+                    aria-pressed={active}
                     onClick={() => setGenShape(s.id)}
-                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11px] transition-colors"
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition-colors"
                     style={{
-                      backgroundColor: active ? 'var(--bg-elevated)' : 'var(--bg-surface)',
-                      color: active ? 'var(--text-primary)' : 'var(--text-muted)',
-                      boxShadow: active ? 'var(--ring-strong)' : 'var(--ring-subtle)',
+                      backgroundColor: active ? 'var(--bg-active)' : 'var(--bg-surface)',
+                      borderColor: active ? 'var(--border-accent)' : 'var(--border-subtle)',
+                      color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                     }}
                     title={s.hint}
                   >
-                    <BotAvatar
-                      botId="shape-chip"
-                      shape={s.id}
-                      seed={genSeed}
-                      size={15}
-                    />
+                    <BotAvatar botId="shape-chip" shape={s.id} seed={genSeed} size={15} />
                     {s.shortLabel}
                   </button>
                 );
               })}
             </div>
 
+            {/* Virtual Camera Avatar Switch */}
+            <div
+              className="flex shrink-0 items-center justify-between gap-3 rounded-[12px] border px-3.5 py-3"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              <div className="min-w-0">
+                <div
+                  id={`${uid}-creator-camera-avatar`}
+                  className="flex items-center gap-1.5 text-[13px] font-medium"
+                >
+                  <Video className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Анимированный аватар в камере</span>
+                </div>
+                <p
+                  className="mt-0.5 text-[12px] leading-snug"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  Показывать анимированное кольцо Callega в окне камеры Google Meet и Телемоста
+                  (слушает / думает / говорит)
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                disabled={genSaving}
+                aria-labelledby={`${uid}-creator-camera-avatar`}
+                aria-checked={genVirtualCameraAvatar}
+                data-checked={genVirtualCameraAvatar ? 'true' : 'false'}
+                onClick={() => setGenVirtualCameraAvatar((v) => !v)}
+                className="v2-toggle"
+              />
+            </div>
+
             <div className="grid shrink-0 grid-cols-1 gap-3">
               <label className="flex flex-col gap-1">
-                <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                <span className="text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
                   Имя бота на встрече
                 </span>
                 <input
                   type="text"
+                  disabled={genSaving}
                   value={genDisplayName}
                   aria-invalid={nameInvalid}
-                  onChange={(e) => {
-                    setGenDisplayName(e.target.value);
-                    setNameEdited(true);
-                    if (nameInvalid && e.target.value.trim()) setNameInvalid(false);
-                  }}
+                  onChange={(e) => handleDisplayNameChange(e.target.value)}
                   placeholder="Протоколист"
                   className="input-field h-9 px-3 text-[13px]"
                   style={
@@ -599,41 +757,109 @@ export function BotCreatorModal({
               </label>
 
               <label className="flex flex-col gap-1">
-                <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                <span className="text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
                   Краткая инструкция
                 </span>
                 <textarea
                   rows={3}
+                  disabled={genSaving}
                   value={genInstructions}
                   onChange={(e) => {
                     setGenInstructions(e.target.value);
                     setInstructionsEdited(true);
                   }}
-                  className="input-field resize-none px-3 py-2 text-[12.5px] leading-relaxed"
+                  className="input-field resize-none px-3 py-2 text-[13px] leading-relaxed"
                 />
               </label>
 
-              {genWakePhrases.length > 0 && (
-                <div
-                  className="flex flex-wrap items-center gap-1.5 text-[11px]"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  <span>Фразы вызова:</span>
-                  {genWakePhrases.map((phrase) => (
-                    <span
-                      key={phrase}
-                      className="rounded-full px-2 py-0.5"
-                      style={{
-                        backgroundColor: 'var(--bg-surface)',
-                        color: 'var(--text-secondary)',
-                        boxShadow: 'var(--ring-subtle)',
-                      }}
-                    >
-                      {phrase}
-                    </span>
-                  ))}
+              {/* Editable & pre-validated wake phrases */}
+              <div
+                className="flex flex-col gap-2 rounded-[12px] border p-3"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--border-subtle)',
+                }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1">
+                  <span
+                    className="text-[12.5px] font-medium"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    Фразы обращения голосом ({genWakePhrases.length}/8)
+                  </span>
+                  <span className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                    Без одиночных слов «коллега», «ассистент», «бот»
+                  </span>
                 </div>
-              )}
+
+                {genWakePhrases.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {genWakePhrases.map((phrase, idx) => (
+                      <span
+                        key={`${phrase}_${idx}`}
+                        className="inline-flex min-h-8 items-center gap-1.5 rounded-full border pl-3 pr-1.5 py-0.5 text-[12.5px] font-medium"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        <span>{phrase}</span>
+                        <button
+                          type="button"
+                          disabled={genSaving}
+                          onClick={() => handleRemoveWakePhrase(idx)}
+                          aria-label={`Удалить фразу обращения ${phrase}`}
+                          className="btn-ghost inline-flex h-6 w-6 items-center justify-center rounded-full p-0"
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="text"
+                    disabled={genSaving || genWakePhrases.length >= 8}
+                    value={newWakePhrase}
+                    aria-invalid={Boolean(wakePhraseError)}
+                    onChange={(e) => {
+                      setNewWakePhrase(e.target.value);
+                      if (wakePhraseError) setWakePhraseError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddWakePhrase();
+                      }
+                    }}
+                    placeholder="Добавить имя или фразу обращения…"
+                    aria-label="Добавить фразу обращения"
+                    className="input-field h-9 flex-1 px-3 text-[12.5px]"
+                  />
+                  <button
+                    type="button"
+                    disabled={genSaving || !newWakePhrase.trim() || genWakePhrases.length >= 8}
+                    onClick={handleAddWakePhrase}
+                    className="btn-secondary inline-flex h-9 items-center justify-center gap-1.5 px-3 text-xs whitespace-nowrap"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    Добавить
+                  </button>
+                </div>
+
+                {wakePhraseError && (
+                  <p
+                    role="alert"
+                    className="text-[12px] leading-snug"
+                    style={{ color: 'var(--status-danger-text)' }}
+                  >
+                    {wakePhraseError}
+                  </p>
+                )}
+              </div>
             </div>
           </div>
 
@@ -652,23 +878,24 @@ export function BotCreatorModal({
           )}
 
           <div
-            className="flex shrink-0 items-center justify-end gap-2 px-5 py-3.5"
+            className="flex shrink-0 flex-wrap items-center justify-end gap-2 px-4 py-3.5 sm:flex-nowrap sm:px-5"
             style={{ boxShadow: '0 -1px 0 var(--border-subtle)' }}
           >
             <button
               type="button"
-              onClick={onClose}
-              className="btn-secondary h-8 px-3 text-xs"
+              disabled={genSaving}
+              onClick={handleRequestClose}
+              className="btn-secondary h-9 flex-1 px-3.5 text-xs sm:flex-none"
             >
               Отмена
             </button>
             <button
               type="submit"
               disabled={genSaving}
-              className="btn-primary inline-flex h-8 items-center gap-1.5 px-4 text-xs"
+              className="btn-primary inline-flex h-9 flex-1 items-center justify-center gap-1.5 px-4 text-xs sm:flex-none"
             >
-              <Plus className="h-3.5 w-3.5" />
-              {genSaving ? 'Создаём…' : 'Создать бота'}
+              <Plus className="h-3.5 w-3.5 shrink-0" />
+              <span>{genSaving ? 'Создаём…' : 'Создать бота'}</span>
             </button>
           </div>
         </form>

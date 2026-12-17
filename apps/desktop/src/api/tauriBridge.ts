@@ -1,5 +1,4 @@
 import type {
-  DaemonHealthResponse,
   DictationConfigureRequest,
   DictationPrereqsReport,
   DictationSnapshot,
@@ -8,15 +7,6 @@ import type {
   IslandState,
 } from './types';
 
-interface TauriDaemonHealthResult {
-  reachable: boolean;
-  daemon_url: string;
-  sidecar_managed: boolean;
-  sidecar_pid?: number | null;
-  health?: DaemonHealthResponse | null;
-  error?: string | null;
-}
-
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
@@ -24,17 +14,6 @@ export function isTauriRuntime(): boolean {
 async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const mod = await import('@tauri-apps/api/core');
   return mod.invoke<T>(cmd, args);
-}
-
-export async function tauriDaemonHealth(): Promise<TauriDaemonHealthResult | null> {
-  if (!isTauriRuntime()) {
-    return null;
-  }
-  try {
-    return await invokeTauri<TauriDaemonHealthResult>('daemon_health');
-  } catch {
-    return null;
-  }
 }
 
 export async function copyTextUniversal(text: string): Promise<boolean> {
@@ -53,19 +32,37 @@ export async function copyTextUniversal(text: string): Promise<boolean> {
       // fallback ниже
     }
   }
+  if (typeof document === 'undefined') return false;
+  const prevActive =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  let ta: HTMLTextAreaElement | null = null;
   try {
-    const ta = document.createElement('textarea');
+    ta = document.createElement('textarea');
     ta.value = text;
     ta.setAttribute('readonly', 'true');
+    ta.setAttribute('aria-hidden', 'true');
     ta.style.position = 'fixed';
+    ta.style.top = '0';
+    ta.style.left = '0';
     ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
     document.body.appendChild(ta);
+    ta.focus({ preventScroll: true });
     ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
+    return document.execCommand('copy');
   } catch {
     return false;
+  } finally {
+    if (ta && ta.parentNode) {
+      ta.parentNode.removeChild(ta);
+    }
+    if (prevActive && prevActive.isConnected) {
+      try {
+        prevActive.focus({ preventScroll: true });
+      } catch {
+        // ignore focus restore failure
+      }
+    }
   }
 }
 

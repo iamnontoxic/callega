@@ -97,7 +97,15 @@ export function captureShortcutFromKeyboardEvent(event: KeyboardEvent): Captured
   if (event.metaKey) mods.push('Super');
 
   if (mods.length === 0) {
-    return { error: 'Нужен модификатор (Ctrl, Alt или Shift) вместе с клавишей.' };
+    return { error: 'Нужен модификатор (Ctrl, Alt или Win/Cmd) вместе с клавишей.' };
+  }
+  const isFunctionKey = /^F([1-9]|1[0-2])$/.test(mainKey);
+  const hasPrimaryModifier = event.ctrlKey || event.altKey || event.metaKey;
+  if (!hasPrimaryModifier && !isFunctionKey) {
+    return {
+      error:
+        'Одиночный Shift разрешён только с F1–F12 — добавьте Ctrl, Alt или Win/Cmd для букв и цифр.',
+    };
   }
   return { accelerator: [...mods, mainKey].join('+') };
 }

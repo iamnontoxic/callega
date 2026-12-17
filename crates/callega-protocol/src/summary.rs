@@ -35,6 +35,48 @@ pub struct ActionItem {
     pub source_utterance_id: Option<u64>,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<T>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+/// Хронологическая глава обсуждения с таймкодом и ссылкой на опорную реплику.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryChapter {
+    pub title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub summary: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub start_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_utterance_id: Option<u64>,
+}
+
+/// Детализированное решение с опциональным владельцем и репликой-источником.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecisionItem {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_utterance_id: Option<u64>,
+}
+
+/// Дословная содержательная цитата участника встречи.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryQuote {
+    pub speaker: String,
+    pub text: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub start_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_utterance_id: Option<u64>,
+}
+
 /// Автосводка встречи (Proactive Summary & Action Plan).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeetingSummary {
@@ -56,6 +98,15 @@ pub struct MeetingSummary {
     /// Открытые вопросы без ответа.
     #[serde(default)]
     pub open_questions: Vec<String>,
+    /// Хронологические главы обсуждения с таймкодами.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<SummaryChapter>,
+    /// Детализированные решения с авторами и источниками.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions_detailed: Vec<DecisionItem>,
+    /// Выделенные содержательные цитаты участников.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notable_quotes: Vec<SummaryQuote>,
     /// Способ генерации («llm» или «offline»); неизвестен для старых сводок.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
@@ -78,6 +129,9 @@ impl MeetingSummary {
             key_decisions: Vec::new(),
             action_plan: Vec::new(),
             open_questions: Vec::new(),
+            chapters: Vec::new(),
+            decisions_detailed: Vec::new(),
+            notable_quotes: Vec::new(),
             generated_at: Utc::now(),
         }
     }
@@ -127,6 +181,23 @@ mod tests {
                 },
             ],
             open_questions: vec!["Нужен ли MCP subscriptions в Phase 2?".to_string()],
+            chapters: vec![SummaryChapter {
+                title: "Архитектура шлюза".to_string(),
+                summary: "Никита представил схему Rust-демона и Python-воркера.".to_string(),
+                start_ms: 12_000,
+                source_utterance_id: Some(1001),
+            }],
+            decisions_detailed: vec![DecisionItem {
+                text: "Утверждён Rust-гибрид (Tauri v2) вместо Electron.".to_string(),
+                owner: Some("Никита".to_string()),
+                source_utterance_id: Some(1020),
+            }],
+            notable_quotes: vec![SummaryQuote {
+                speaker: "Никита".to_string(),
+                text: "IPC между демоном и воркером остаётся строго JSONL без лишних абстракций.".to_string(),
+                start_ms: 29_500,
+                source_utterance_id: Some(1021),
+            }],
             generated_at: fixed_ts(),
         };
         assert_eq!(round_trip(&summary), summary);
@@ -173,7 +244,39 @@ mod tests {
             assert_eq!(json["completed_work"], serde_json::json!([]));
             assert!(json.get("source").is_none());
             assert!(json.get("model").is_none());
+            assert!(json.get("chapters").is_none());
+            assert!(json.get("decisions_detailed").is_none());
+            assert!(json.get("notable_quotes").is_none());
         }
+    }
+
+    #[test]
+    fn rich_summary_sections_skip_when_empty_and_round_trip_when_populated() {
+        let empty = MeetingSummary::new("gm_empty", "Short sync");
+        let empty_json = serde_json::to_value(&empty).expect("serialize empty");
+        assert!(empty_json.get("chapters").is_none());
+        assert!(empty_json.get("decisions_detailed").is_none());
+        assert!(empty_json.get("notable_quotes").is_none());
+        assert_eq!(round_trip(&empty), empty);
+
+        // Проверка десериализации с null/опущенными опциональными полями от LLM.
+        let partial: MeetingSummary = serde_json::from_value(serde_json::json!({
+            "meeting_id": "gm_partial",
+            "executive_summary": "Итоги спринта.",
+            "chapters": [{"title": "Статус релиза", "summary": null, "start_ms": null}],
+            "decisions_detailed": [{"text": "Выкатываем во вторник", "owner": null, "source_utterance_id": 77}],
+            "notable_quotes": [{"speaker": "Мария", "text": "Все миграции прошли чисто.", "start_ms": null}],
+            "generated_at": fixed_ts()
+        }))
+        .expect("deserialize partial rich summary");
+        assert_eq!(partial.chapters.len(), 1);
+        assert_eq!(partial.chapters[0].summary, "");
+        assert_eq!(partial.chapters[0].start_ms, 0);
+        assert_eq!(partial.chapters[0].source_utterance_id, None);
+        assert_eq!(partial.decisions_detailed[0].owner, None);
+        assert_eq!(partial.decisions_detailed[0].source_utterance_id, Some(77));
+        assert_eq!(partial.notable_quotes[0].start_ms, 0);
+        assert_eq!(round_trip(&partial), partial);
     }
 
     #[test]

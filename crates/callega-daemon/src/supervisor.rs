@@ -132,6 +132,9 @@ pub struct JoinMeetingRequest {
     /// Явная передача запускаемой сессии указанной привязке Hermes этого профиля (owner-only).
     #[serde(default)]
     pub hermes_binding_id: Option<String>,
+    /// Опциональный override виртуального аватара камеры для этой встречи (`None` -> из `BotProfile`).
+    #[serde(default)]
+    pub virtual_camera_avatar: Option<bool>,
 }
 
 fn default_language() -> String {
@@ -155,6 +158,7 @@ impl JoinMeetingRequest {
             force: false,
             activation_override: None,
             hermes_binding_id: None,
+            virtual_camera_avatar: None,
         }
     }
 }
@@ -1195,6 +1199,9 @@ impl BotSupervisor {
             daemon_epoch: Some(daemon_epoch),
             effective_voice: Some(effective_voice),
             room_policy: Some(room_policy),
+            virtual_camera_avatar: req
+                .virtual_camera_avatar
+                .unwrap_or(profile.virtual_camera_avatar),
         };
         if cmd_tx.send(join_cmd).await.is_err() {
             self.abort_failed_join(&session.id, "worker stdin channel closed immediately").await;
@@ -2634,5 +2641,128 @@ mod tests {
             e.payload,
             DaemonEventPayload::MeetingStatus { status: MeetingStatus::Error, .. }
         )));
+    }
+
+    struct SharedRecordingJoinSpawner {
+        seen: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait]
+    impl WorkerSpawner for SharedRecordingJoinSpawner {
+        async fn spawn(&self, ctx: WorkerSpawnContext) -> Result<WorkerHandle, SupervisorError> {
+            let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerCommand>(16);
+            let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>(32);
+            let (kill_tx, _kill_rx) = oneshot::channel::<()>();
+            let seen = self.seen.clone();
+            tokio::spawn(async move {
+                while let Some(cmd) = cmd_rx.recv().await {
+                    match cmd {
+                        WorkerCommand::Join {
+                            session_id,
+                            platform,
+                            virtual_camera_avatar,
+                            ..
+                        } => {
+                            seen.lock().unwrap().push(virtual_camera_avatar);
+                            let _ = event_tx
+                                .send(WorkerEvent::Ready {
+                                    session_id: session_id.clone(),
+                                    worker_pid: 7777,
+                                    platform,
+                                    artifacts_dir: ctx.session_dir.to_string_lossy().to_string(),
+                                    browser: Some("test".to_string()),
+                                    ipc_voice_version: Some(IPC_VOICE_VERSION),
+                                    capabilities: REQUIRED_VOICE_CAPABILITIES
+                                        .iter()
+                                        .map(|s| (*s).to_string())
+                                        .collect(),
+                                })
+                                .await;
+                            let _ = event_tx
+                                .send(WorkerEvent::MeetingStatus {
+                                    session_id,
+                                    status: MeetingStatus::InCall,
+                                    in_call: true,
+                                    lobby_waiting: false,
+                                    participants: vec![],
+                                })
+                                .await;
+                        }
+                        WorkerCommand::Leave { request_id, reason } => {
+                            let _ = event_tx
+                                .send(WorkerEvent::CommandResult {
+                                    session_id: Some(ctx.meeting_id.clone()),
+                                    request_id,
+                                    ok: true,
+                                    error: None,
+                                    duration_ms: Some(1),
+                                    error_code: None,
+                                    voice_revision: None,
+                                })
+                                .await;
+                            let _ = event_tx
+                                .send(WorkerEvent::Ended {
+                                    session_id: ctx.meeting_id.clone(),
+                                    reason,
+                                    utterance_count: 0,
+                                    screen_count: 0,
+                                    artifacts_dir: ctx.session_dir.to_string_lossy().to_string(),
+                                })
+                                .await;
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            Ok(WorkerHandle {
+                pid: 7777,
+                cmd_tx,
+                event_rx,
+                kill_tx: Some(kill_tx),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn join_resolves_virtual_camera_avatar_from_request_or_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let bus = Arc::new(EventBus::with_defaults());
+        let sb = Arc::new(CeSandbox::new(tmp.path()).unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sup = BotSupervisor::new(
+            db.clone(),
+            bus,
+            sb,
+            Arc::new(SharedRecordingJoinSpawner { seen: seen.clone() }),
+        );
+
+        // 1. По умолчанию профиль = true, req = None -> Join получает true.
+        let s1 = sup
+            .join_meeting(JoinMeetingRequest::minimal("https://meet.google.com/abc-defg-hij"), None)
+            .await
+            .expect("join 1");
+        sup.leave_meeting(&s1.id, None).await.expect("leave 1");
+
+        // 2. В профиле virtual_camera_avatar = false, req = None -> Join получает false.
+        let mut no_cam_profile = BotProfile::new("nocam", "NoCam Bot", callega_protocol::BotMode::HermesConnected);
+        no_cam_profile.id = "bot_nocam".to_string();
+        no_cam_profile.virtual_camera_avatar = false;
+        db.upsert_bot_profile(&no_cam_profile).unwrap();
+
+        let mut req2 = JoinMeetingRequest::minimal("https://meet.google.com/abc-defg-hij");
+        req2.bot_profile_id = Some("bot_nocam".to_string());
+        let s2 = sup.join_meeting(req2, None).await.expect("join 2");
+        sup.leave_meeting(&s2.id, None).await.expect("leave 2");
+
+        // 3. В профиле false, но req.virtual_camera_avatar = Some(true) -> Join получает true.
+        let mut req3 = JoinMeetingRequest::minimal("https://meet.google.com/abc-defg-hij");
+        req3.bot_profile_id = Some("bot_nocam".to_string());
+        req3.virtual_camera_avatar = Some(true);
+        let s3 = sup.join_meeting(req3, None).await.expect("join 3");
+        sup.leave_meeting(&s3.id, None).await.expect("leave 3");
+
+        assert_eq!(*seen.lock().unwrap(), vec![true, false, true]);
     }
 }

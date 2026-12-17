@@ -1,6 +1,7 @@
 /**
  * Минималистичный генератор QR-кодов (ISO/IEC 18004, Byte mode, ECC Level L, v1..v10)
- * без внешних зависимостей. Поддерживает до 271 байта UTF-8 (хватает для pairing URL).
+ * без внешних зависимостей. Поддерживает до 271 байта UTF-8 (хватает для pairing URL)
+ * и автоматический выбор оптимальной маски 0..7 по штрафным правилам ISO/IEC 18004.
  */
 
 interface QrVersionSpec {
@@ -101,6 +102,129 @@ function computeVersionBits(version: number): number {
   return (version << 12) | rem;
 }
 
+function maskBit(mask: number, r: number, c: number): boolean {
+  switch (mask) {
+    case 0:
+      return (r + c) % 2 === 0;
+    case 1:
+      return r % 2 === 0;
+    case 2:
+      return c % 3 === 0;
+    case 3:
+      return (r + c) % 3 === 0;
+    case 4:
+      return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+    case 5:
+      return ((r * c) % 2) + ((r * c) % 3) === 0;
+    case 6:
+      return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+    default:
+      return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+  }
+}
+
+function writeFormatInfo(modules: boolean[][], n: number, eccIndicator: number, mask: number): void {
+  const fmt = computeFormatBits(eccIndicator, mask);
+  for (let i = 0; i <= 5; i++) modules[8][i] = ((fmt >>> (14 - i)) & 1) === 1;
+  modules[8][7] = ((fmt >>> 8) & 1) === 1;
+  modules[8][8] = ((fmt >>> 7) & 1) === 1;
+  modules[7][8] = ((fmt >>> 6) & 1) === 1;
+  for (let i = 9; i <= 14; i++) modules[14 - i][8] = ((fmt >>> (14 - i)) & 1) === 1;
+
+  for (let i = 0; i < 8; i++) modules[8][n - 1 - i] = ((fmt >>> i) & 1) === 1;
+  for (let i = 8; i < 15; i++) modules[n - 15 + i][8] = ((fmt >>> i) & 1) === 1;
+}
+
+function evaluateLinePenalty(line: boolean[]): number {
+  let score = 0;
+  const n = line.length;
+
+  // Rule N1: runs of 5+ same-colored modules
+  let runColor = line[0];
+  let runLen = 1;
+  for (let i = 1; i < n; i++) {
+    if (line[i] === runColor) {
+      runLen++;
+    } else {
+      if (runLen >= 5) score += 3 + (runLen - 5);
+      runColor = line[i];
+      runLen = 1;
+    }
+  }
+  if (runLen >= 5) score += 3 + (runLen - 5);
+
+  // Rule N3: finder-like 1:1:3:1:1 with 4-light quiet zone on either side
+  for (let i = 0; i <= n - 11; i++) {
+    const matchA =
+      line[i] &&
+      !line[i + 1] &&
+      line[i + 2] &&
+      line[i + 3] &&
+      line[i + 4] &&
+      !line[i + 5] &&
+      line[i + 6] &&
+      !line[i + 7] &&
+      !line[i + 8] &&
+      !line[i + 9] &&
+      !line[i + 10];
+    const matchB =
+      !line[i] &&
+      !line[i + 1] &&
+      !line[i + 2] &&
+      !line[i + 3] &&
+      line[i + 4] &&
+      !line[i + 5] &&
+      line[i + 6] &&
+      line[i + 7] &&
+      line[i + 8] &&
+      !line[i + 9] &&
+      line[i + 10];
+    if (matchA || matchB) score += 40;
+  }
+
+  return score;
+}
+
+function evaluatePenalty(modules: boolean[][]): number {
+  const n = modules.length;
+  let score = 0;
+
+  // Rules N1 & N3 for rows
+  for (let r = 0; r < n; r++) {
+    score += evaluateLinePenalty(modules[r]);
+  }
+
+  // Rules N1 & N3 for columns
+  const col = new Array<boolean>(n);
+  for (let c = 0; c < n; c++) {
+    for (let r = 0; r < n; r++) col[r] = modules[r][c];
+    score += evaluateLinePenalty(col);
+  }
+
+  // Rule N2: 2x2 same-colored blocks
+  for (let r = 0; r < n - 1; r++) {
+    for (let c = 0; c < n - 1; c++) {
+      const v = modules[r][c];
+      if (v === modules[r][c + 1] && v === modules[r + 1][c] && v === modules[r + 1][c + 1]) {
+        score += 3;
+      }
+    }
+  }
+
+  // Rule N4: balance of dark vs light modules
+  let darkCount = 0;
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      if (modules[r][c]) darkCount++;
+    }
+  }
+  const darkPct = (darkCount * 100) / (n * n);
+  const k = Math.floor(Math.abs(darkPct - 50) / 5);
+  score += k * 10;
+
+  return score;
+}
+
 export interface QrMatrix {
   size: number;
   modules: boolean[][];
@@ -163,12 +287,12 @@ export function encodeQrMatrix(text: string): QrMatrix | null {
   }
 
   const n = spec.size;
-  const modules: boolean[][] = Array.from({ length: n }, () => Array<boolean>(n).fill(false));
+  const baseModules: boolean[][] = Array.from({ length: n }, () => Array<boolean>(n).fill(false));
   const isFunc: boolean[][] = Array.from({ length: n }, () => Array<boolean>(n).fill(false));
 
   const setFunc = (r: number, c: number, dark: boolean) => {
     if (r >= 0 && r < n && c >= 0 && c < n) {
-      modules[r][c] = dark;
+      baseModules[r][c] = dark;
       isFunc[r][c] = true;
     }
   };
@@ -235,7 +359,7 @@ export function encodeQrMatrix(text: string): QrMatrix | null {
     }
   }
 
-  // Place data bits (mask 0: (r + c) % 2 === 0)
+  // Place unmasked data bits
   let bitPos = 0;
   const totalBits = interleaved.length * 8;
   let upward = true;
@@ -251,34 +375,51 @@ export function encodeQrMatrix(text: string): QrMatrix | null {
           bit = ((interleaved[bitPos >>> 3] >>> (7 - (bitPos & 7))) & 1) === 1;
           bitPos++;
         }
-        if ((r + c) % 2 === 0) bit = !bit;
-        modules[r][c] = bit;
+        baseModules[r][c] = bit;
       }
     }
     upward = !upward;
   }
 
-  // Write format info (ECC L = 0b01, Mask = 0)
-  const fmt = computeFormatBits(0b01, 0);
-  for (let i = 0; i <= 5; i++) setFunc(8, i, ((fmt >>> (14 - i)) & 1) === 1);
-  setFunc(8, 7, ((fmt >>> 8) & 1) === 1);
-  setFunc(8, 8, ((fmt >>> 7) & 1) === 1);
-  setFunc(7, 8, ((fmt >>> 6) & 1) === 1);
-  for (let i = 9; i <= 14; i++) setFunc(14 - i, 8, ((fmt >>> (14 - i)) & 1) === 1);
+  // Evaluate all 8 ISO/IEC 18004 masks (ECC L = 0b01) and pick the lowest penalty
+  let bestModules = baseModules;
+  let bestPenalty = Number.POSITIVE_INFINITY;
 
-  for (let i = 0; i < 8; i++) setFunc(8, n - 1 - i, ((fmt >>> i) & 1) === 1);
-  for (let i = 8; i < 15; i++) setFunc(n - 15 + i, 8, ((fmt >>> i) & 1) === 1);
+  for (let mask = 0; mask < 8; mask++) {
+    const candidate: boolean[][] = Array.from({ length: n }, (_, r) => {
+      const row = baseModules[r].slice();
+      for (let c = 0; c < n; c++) {
+        if (!isFunc[r][c] && maskBit(mask, r, c)) {
+          row[c] = !row[c];
+        }
+      }
+      return row;
+    });
+    writeFormatInfo(candidate, n, 0b01, mask);
+    const penalty = evaluatePenalty(candidate);
+    if (penalty < bestPenalty) {
+      bestPenalty = penalty;
+      bestModules = candidate;
+    }
+  }
 
-  return { size: n, modules };
+  return { size: n, modules: bestModules };
 }
 
 export function qrMatrixToSvgPath(matrix: QrMatrix): string {
   const parts: string[] = [];
   for (let r = 0; r < matrix.size; r++) {
-    for (let c = 0; c < matrix.size; c++) {
-      if (matrix.modules[r][c]) {
-        parts.push(`M${c},${r}h1v1h-1z`);
+    const row = matrix.modules[r];
+    let c = 0;
+    while (c < matrix.size) {
+      if (!row[c]) {
+        c++;
+        continue;
       }
+      const start = c;
+      while (c < matrix.size && row[c]) c++;
+      const len = c - start;
+      parts.push(`M${start},${r}h${len}v1h-${len}z`);
     }
   }
   return parts.join('');

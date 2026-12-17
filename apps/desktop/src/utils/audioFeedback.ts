@@ -1,5 +1,24 @@
 const CHIMES_STORAGE_KEY = 'callega_dictation_chimes_v1';
 
+let sharedAudioCtx: AudioContext | null = null;
+
+function getSharedAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  if (sharedAudioCtx && sharedAudioCtx.state !== 'closed') {
+    return sharedAudioCtx;
+  }
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  try {
+    sharedAudioCtx = new AudioCtx();
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
 export function getDictationChimesEnabled(): boolean {
   try {
     const saved = localStorage.getItem(CHIMES_STORAGE_KEY);
@@ -18,27 +37,20 @@ export function setDictationChimesEnabled(enabled: boolean): void {
   }
 }
 
-function playToneSequence(notes: Array<{ freq: number; delayMs: number; durationMs: number; gain: number }>): void {
-  if (typeof window === 'undefined') return;
-  const AudioCtx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!AudioCtx) return;
-
+function scheduleNotes(
+  ctx: AudioContext,
+  notes: Array<{ freq: number; delayMs: number; durationMs: number; gain: number }>,
+): void {
   try {
-    const ctx = new AudioCtx();
     const now = ctx.currentTime;
-    let maxEnd = 0;
-
     for (const note of notes) {
       const osc = ctx.createOscillator();
       const amp = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(note.freq, now + note.delayMs / 1000);
-
       const start = now + note.delayMs / 1000;
       const end = start + note.durationMs / 1000;
-      maxEnd = Math.max(maxEnd, end);
+
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(note.freq, start);
 
       amp.gain.setValueAtTime(0.0001, start);
       amp.gain.exponentialRampToValueAtTime(note.gain, start + 0.012);
@@ -46,16 +58,35 @@ function playToneSequence(notes: Array<{ freq: number; delayMs: number; duration
 
       osc.connect(amp);
       amp.connect(ctx.destination);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          amp.disconnect();
+        } catch {
+          // ignore disconnect errors
+        }
+      };
       osc.start(start);
       osc.stop(end + 0.02);
     }
-
-    window.setTimeout(() => {
-      void ctx.close().catch(() => {});
-    }, Math.ceil((maxEnd - now) * 1000) + 120);
   } catch {
     // Ignore autoplay/device restrictions
   }
+}
+
+function playToneSequence(
+  notes: Array<{ freq: number; delayMs: number; durationMs: number; gain: number }>,
+): void {
+  const ctx = getSharedAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    void ctx
+      .resume()
+      .then(() => scheduleNotes(ctx, notes))
+      .catch(() => {});
+    return;
+  }
+  scheduleNotes(ctx, notes);
 }
 
 /** Мягкий восходящий сигнал начала диктовки. */

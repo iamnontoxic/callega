@@ -55,7 +55,7 @@ pub use services::{
     LlmConfig, SelectSttModelRequest, ServiceConfig, ServiceHealthStatus, ServiceKind, ServiceState,
     SttConfig, SttMode, SttModel, SttModelCatalog, TtsConfig, TtsMode, DEFAULT_LOCAL_STT_MODEL,
 };
-pub use summary::{ActionItem, MeetingSummary, Priority};
+pub use summary::{ActionItem, DecisionItem, MeetingSummary, Priority, SummaryChapter, SummaryQuote};
 pub use voice::{
     normalize_wake_phrase, suggest_wake_phrase, wake_phrases_conflict, ActiveVoiceSource,
     BackchannelPolicy, BargeInConfig, BargeInSensitivity, CrossTalkPolicy, EffectiveVoice,

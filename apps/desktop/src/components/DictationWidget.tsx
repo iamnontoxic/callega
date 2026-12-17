@@ -9,17 +9,41 @@ import {
   shareNativeText,
 } from '../utils/exportShare';
 
-interface DictationWidgetProps {
+export interface DictationWidgetProps {
   snapshot: DictationSnapshot;
   lastWebText?: string | null;
+  detailViewOpen?: boolean;
   onStop: () => void;
   onCancel: () => void;
   onRetryCopy: () => void;
   onDiscardPending: () => void;
   onOpenSettings: () => void;
+  onOpenSpeechSettings?: () => void;
   onOpenMicSettings: () => void;
   onDismissError: () => void;
   onDismissWebResult?: () => void;
+}
+
+function resolveErrorFallbackMessage(errorCode?: string | null): string {
+  switch (errorCode) {
+    case 'empty_speech':
+    case 'silence':
+    case 'empty_result':
+      return 'Не расслышал — попробуйте сказать чуть громче';
+    case 'mic_denied':
+    case 'mic_permission':
+      return 'Нет доступа к микрофону';
+    case 'hotkey_conflict':
+      return 'Горячая клавиша занята другим приложением';
+    case 'stt_unavailable':
+      return 'Распознавание речи не запущено';
+    case 'stt_timeout':
+      return 'Превышено время ожидания STT';
+    case 'stt_invalid':
+      return 'Ошибка настройки распознавания речи';
+    default:
+      return 'Ошибка диктовки';
+  }
 }
 
 /**
@@ -29,11 +53,13 @@ interface DictationWidgetProps {
 export function DictationWidget({
   snapshot,
   lastWebText,
+  detailViewOpen = false,
   onStop,
   onCancel,
   onRetryCopy,
   onDiscardPending,
   onOpenSettings,
+  onOpenSpeechSettings,
   onOpenMicSettings,
   onDismissError,
   onDismissWebResult,
@@ -47,10 +73,15 @@ export function DictationWidget({
   }
 
   const isError = state === 'error';
-  const isCopied = state === 'copied' || (hasWebActions && (state === 'idle' || state === 'disabled'));
+  const isCopied =
+    state === 'copied' || (hasWebActions && (state === 'idle' || state === 'disabled'));
   const isRecording = state === 'recording';
   const barLevel = Math.max(0.08, Math.min(1, level ?? 0));
   const nativeShare = canNativeShare();
+
+  const isMicError = errorCode === 'mic_denied' || errorCode === 'mic_permission';
+  const isSttError = Boolean(errorCode && errorCode.startsWith('stt_'));
+  const handleOpenSpeech = onOpenSpeechSettings ?? onOpenSettings;
 
   const handleShareWeb = async () => {
     if (!lastWebText) return;
@@ -67,15 +98,17 @@ export function DictationWidget({
     await openInClaude(formatDictationAiPrompt(lastWebText));
   };
 
+  const bottomPositionClass = detailViewOpen ? 'bottom-16 sm:bottom-20' : 'bottom-4';
+
   return (
     <aside
       role="status"
       aria-live="polite"
       aria-label="Статус быстрой диктовки"
-      className="fixed right-4 bottom-4 z-40 flex max-w-[calc(100vw-2rem)] flex-col gap-2 rounded-[14px] px-3.5 py-2 text-xs backdrop-blur-md"
+      className={`fixed right-4 ${bottomPositionClass} z-[55] flex max-w-[calc(100vw-2rem)] flex-col gap-2 rounded-[14px] px-3.5 py-2 text-xs backdrop-blur-md transition-[bottom] duration-150`}
       style={{
         backgroundColor: 'var(--bg-elevated)',
-        boxShadow: 'var(--ring-std), 0 12px 32px rgba(0, 0, 0, 0.5)',
+        boxShadow: 'var(--ring-std), var(--shadow-card)',
         color: 'var(--text-primary)',
       }}
     >
@@ -88,10 +121,10 @@ export function DictationWidget({
             onClick={onCancel}
             title="Отмена"
             aria-label="Отмена"
-            className="ml-1 inline-grid h-5 w-5 place-items-center rounded-full hover:bg-[var(--bg-hover)]"
+            className="ml-1 inline-grid h-6 w-6 place-items-center rounded-full hover:bg-[var(--bg-hover)]"
             style={{ color: 'var(--text-muted)' }}
           >
-            <X className="h-3 w-3" />
+            <X className="h-3.5 w-3.5" />
           </button>
         </div>
       )}
@@ -120,7 +153,10 @@ export function DictationWidget({
             />
           </div>
           {warningSecondsLeft !== null && warningSecondsLeft !== undefined && (
-            <span className="font-mono-tabular text-[11px]" style={{ color: 'var(--status-warn-text)' }}>
+            <span
+              className="font-mono-tabular text-[11px]"
+              style={{ color: 'var(--status-warn-text)' }}
+            >
               {warningSecondsLeft}с
             </span>
           )}
@@ -129,7 +165,7 @@ export function DictationWidget({
             onClick={onStop}
             title="Завершить запись"
             aria-label="Завершить запись"
-            className="btn-primary inline-grid h-6 w-6 place-items-center rounded-full"
+            className="btn-primary inline-grid h-7 w-7 place-items-center rounded-full p-0"
           >
             <Square className="h-2.5 w-2.5 fill-current" />
           </button>
@@ -138,7 +174,7 @@ export function DictationWidget({
             onClick={onCancel}
             title="Отмена"
             aria-label="Отмена"
-            className="inline-grid h-6 w-6 place-items-center rounded-full hover:bg-[var(--bg-hover)]"
+            className="inline-grid h-7 w-7 place-items-center rounded-full hover:bg-[var(--bg-hover)]"
             style={{ color: 'var(--text-secondary)' }}
           >
             <X className="h-3.5 w-3.5" />
@@ -149,17 +185,23 @@ export function DictationWidget({
       {(state === 'transcribing' || state === 'copying') && (
         <div className="flex items-center gap-2">
           <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: 'var(--text-secondary)' }} />
-          <span>{state === 'transcribing' ? 'Распознаю…' : 'Копирую…'}</span>
+          <span>
+            {state === 'transcribing'
+              ? 'Распознаю…'
+              : snapshot.autoPaste
+                ? 'Вставляю…'
+                : 'Копирую…'}
+          </span>
           {state === 'transcribing' && (
             <button
               type="button"
               onClick={onCancel}
               title="Отмена"
               aria-label="Отмена"
-              className="ml-1 inline-grid h-5 w-5 place-items-center rounded-full hover:bg-[var(--bg-hover)]"
+              className="ml-1 inline-grid h-6 w-6 place-items-center rounded-full hover:bg-[var(--bg-hover)]"
               style={{ color: 'var(--text-muted)' }}
             >
-              <X className="h-3 w-3" />
+              <X className="h-3.5 w-3.5" />
             </button>
           )}
         </div>
@@ -182,7 +224,7 @@ export function DictationWidget({
                 <button
                   type="button"
                   onClick={() => void handleShareWeb()}
-                  className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+                  className="inline-flex min-h-7 items-center gap-1 rounded-[6px] px-2 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--text-secondary)' }}
                   title="Поделиться"
                 >
@@ -193,7 +235,7 @@ export function DictationWidget({
               <button
                 type="button"
                 onClick={() => void handleChatGptWeb()}
-                className="rounded-[6px] px-1.5 py-0.5 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+                className="min-h-7 rounded-[6px] px-2 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
                 style={{ color: 'var(--text-secondary)' }}
               >
                 ChatGPT
@@ -201,7 +243,7 @@ export function DictationWidget({
               <button
                 type="button"
                 onClick={() => void handleClaudeWeb()}
-                className="rounded-[6px] px-1.5 py-0.5 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+                className="min-h-7 rounded-[6px] px-2 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
                 style={{ color: 'var(--text-secondary)' }}
               >
                 Claude
@@ -212,10 +254,10 @@ export function DictationWidget({
                   onClick={onDismissWebResult}
                   title="Закрыть"
                   aria-label="Закрыть"
-                  className="inline-grid h-5 w-5 place-items-center rounded-full hover:bg-[var(--bg-hover)]"
+                  className="inline-grid h-6 w-6 place-items-center rounded-full hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  <X className="h-3 w-3" />
+                  <X className="h-3.5 w-3.5" />
                 </button>
               )}
             </>
@@ -238,21 +280,16 @@ export function DictationWidget({
                 style={{ backgroundColor: 'var(--status-danger-dot)' }}
                 aria-hidden="true"
               />
-              <span>
-                {errorMessage ||
-                  (errorCode === 'empty_speech'
-                    ? 'Не расслышал'
-                    : 'Ошибка диктовки')}
-              </span>
+              <span>{errorMessage || resolveErrorFallbackMessage(errorCode)}</span>
             </div>
             <button
               type="button"
               onClick={canRetryCopy ? onDiscardPending : onDismissError}
-              className="inline-grid h-5 w-5 place-items-center rounded-full hover:bg-[var(--bg-hover)]"
+              className="inline-grid h-6 w-6 place-items-center rounded-full hover:bg-[var(--bg-hover)]"
               style={{ color: 'var(--text-muted)' }}
               aria-label="Закрыть"
             >
-              <X className="h-3 w-3" />
+              <X className="h-3.5 w-3.5" />
             </button>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -260,27 +297,25 @@ export function DictationWidget({
               <button
                 type="button"
                 onClick={onOpenSettings}
-                className="btn-secondary px-2 py-1 text-[11px]"
+                className="btn-secondary min-h-7 px-2.5 py-1 text-[11px]"
               >
                 Сочетание
               </button>
             )}
-            {errorCode === 'mic_denied' && (
+            {isMicError && (
               <button
                 type="button"
                 onClick={onOpenMicSettings}
-                className="btn-secondary px-2 py-1 text-[11px]"
+                className="btn-secondary min-h-7 px-2.5 py-1 text-[11px]"
               >
                 Доступ к микрофону
               </button>
             )}
-            {(errorCode === 'stt_unavailable' ||
-              errorCode === 'stt_timeout' ||
-              errorCode === 'stt_invalid') && (
+            {isSttError && (
               <button
                 type="button"
-                onClick={onOpenSettings}
-                className="btn-secondary px-2 py-1 text-[11px]"
+                onClick={handleOpenSpeech}
+                className="btn-secondary min-h-7 px-2.5 py-1 text-[11px]"
               >
                 Настроить STT
               </button>
@@ -290,7 +325,7 @@ export function DictationWidget({
                 <button
                   type="button"
                   onClick={onRetryCopy}
-                  className="btn-primary inline-flex items-center gap-1 px-2 py-1 text-[11px]"
+                  className="btn-primary inline-flex min-h-7 items-center gap-1 px-2.5 py-1 text-[11px]"
                 >
                   <ClipboardCopy className="h-3 w-3" />
                   Копировать
@@ -298,7 +333,7 @@ export function DictationWidget({
                 <button
                   type="button"
                   onClick={onDiscardPending}
-                  className="btn-secondary inline-flex items-center gap-1 px-2 py-1 text-[11px]"
+                  className="btn-secondary inline-flex min-h-7 items-center gap-1 px-2.5 py-1 text-[11px]"
                 >
                   <Trash2 className="h-3 w-3" />
                   Удалить

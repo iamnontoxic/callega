@@ -8,10 +8,11 @@ use std::sync::Mutex;
 
 use callega_protocol::{
     ActionItem, AgentAttribution, AgentAuditEntry, AgentAuditEventType, AuditResultStatus,
-    BotMode, BotProfile, EffectiveVoice, HermesBinding, HermesBindingStatus, HermesTarget,
-    MeetingSession, MeetingStatus, MeetingSummary, Participant, PlatformId, ResponseStyle,
-    SandboxPolicy, ScreenFrame, ServiceConfig, SourceKind, Utterance, UtteranceSource,
-    VoiceActivationMode, VoiceDefaultsV1, VoiceModeConfig, VoiceReason,
+    BotMode, BotProfile, DecisionItem, EffectiveVoice, HermesBinding, HermesBindingStatus,
+    HermesTarget, MeetingSession, MeetingStatus, MeetingSummary, Participant, PlatformId,
+    ResponseStyle, SandboxPolicy, ScreenFrame, ServiceConfig, SourceKind, SummaryChapter,
+    SummaryQuote, Utterance, UtteranceSource, VoiceActivationMode, VoiceDefaultsV1,
+    VoiceModeConfig, VoiceReason,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -171,6 +172,24 @@ impl Database {
             tx.execute_batch("PRAGMA user_version = 2;")?;
             tx.commit()?;
         }
+        if user_version < 3 {
+            let tx = conn.transaction()?;
+            ensure_column(
+                &tx,
+                "bot_profiles",
+                "virtual_camera_avatar",
+                "INTEGER NOT NULL DEFAULT 1",
+            )?;
+            for column in [
+                "chapters_json",
+                "decisions_detailed_json",
+                "notable_quotes_json",
+            ] {
+                ensure_column(&tx, "summaries", column, "TEXT NOT NULL DEFAULT '[]'")?;
+            }
+            tx.execute_batch("PRAGMA user_version = 3;")?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -235,9 +254,9 @@ impl Database {
             "INSERT INTO bot_profiles (
                 id, name, mode, display_name, instructions, response_style,
                 voice_enabled, barge_in_enabled, sandbox_json, llm_endpoint, tts_voice,
-                voice_config_json, profile_revision,
+                voice_config_json, profile_revision, virtual_camera_avatar,
                 created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 mode = excluded.mode,
@@ -251,6 +270,7 @@ impl Database {
                 tts_voice = excluded.tts_voice,
                 voice_config_json = excluded.voice_config_json,
                 profile_revision = excluded.profile_revision,
+                virtual_camera_avatar = excluded.virtual_camera_avatar,
                 updated_at = excluded.updated_at",
             params![
                 profile.id,
@@ -266,6 +286,7 @@ impl Database {
                 profile.tts_voice,
                 voice_config_json,
                 profile.profile_revision.max(1) as i64,
+                bool_to_int(profile.virtual_camera_avatar),
                 now,
             ],
         )?;
@@ -277,7 +298,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, name, mode, display_name, instructions, response_style,
                     voice_enabled, barge_in_enabled, sandbox_json, llm_endpoint, tts_voice,
-                    voice_config_json, profile_revision
+                    voice_config_json, profile_revision, virtual_camera_avatar
              FROM bot_profiles WHERE id = ?1",
         )?;
         let row = stmt
@@ -291,7 +312,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, name, mode, display_name, instructions, response_style,
                     voice_enabled, barge_in_enabled, sandbox_json, llm_endpoint, tts_voice,
-                    voice_config_json, profile_revision
+                    voice_config_json, profile_revision, virtual_camera_avatar
              FROM bot_profiles ORDER BY created_at ASC, id ASC",
         )?;
         let rows = stmt.query_map([], map_bot_profile_row)?;
@@ -675,12 +696,15 @@ impl Database {
         let decisions = serde_json::to_string(&summary.key_decisions)?;
         let action_plan = serde_json::to_string(&summary.action_plan)?;
         let open_questions = serde_json::to_string(&summary.open_questions)?;
+        let chapters = serde_json::to_string(&summary.chapters)?;
+        let decisions_detailed = serde_json::to_string(&summary.decisions_detailed)?;
+        let notable_quotes = serde_json::to_string(&summary.notable_quotes)?;
         conn.execute(
             "INSERT INTO summaries (
                 meeting_id, executive_summary, key_decisions_json, action_plan_json,
                 open_questions_json, generated_at, key_topics_json, completed_work_json,
-                source, model, revision
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)
+                source, model, chapters_json, decisions_detailed_json, notable_quotes_json, revision
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1)
             ON CONFLICT(meeting_id) DO UPDATE SET
                 executive_summary = excluded.executive_summary,
                 key_decisions_json = excluded.key_decisions_json,
@@ -691,6 +715,9 @@ impl Database {
                 completed_work_json = excluded.completed_work_json,
                 source = excluded.source,
                 model = excluded.model,
+                chapters_json = excluded.chapters_json,
+                decisions_detailed_json = excluded.decisions_detailed_json,
+                notable_quotes_json = excluded.notable_quotes_json,
                 revision = summaries.revision + 1",
             params![
                 summary.meeting_id,
@@ -703,6 +730,9 @@ impl Database {
                 serde_json::to_string(&summary.completed_work)?,
                 summary.source,
                 summary.model,
+                chapters,
+                decisions_detailed,
+                notable_quotes,
             ],
         )?;
         Ok(())
@@ -713,7 +743,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT meeting_id, executive_summary, key_decisions_json, action_plan_json,
                     open_questions_json, generated_at, key_topics_json, completed_work_json,
-                    source, model
+                    source, model, chapters_json, decisions_detailed_json, notable_quotes_json
              FROM summaries WHERE meeting_id = ?1",
         )?;
         let row = stmt
@@ -1139,6 +1169,7 @@ fn map_bot_profile_row(row: &Row<'_>) -> rusqlite::Result<Result<BotProfile, DbE
     let tts_voice: Option<String> = row.get(10)?;
     let voice_config_json: Option<String> = row.get(11)?;
     let profile_revision: i64 = row.get(12)?;
+    let virtual_camera_avatar: Option<i64> = row.get(13)?;
 
     Ok((|| {
         let mode: BotMode = snake_to_enum(&mode_raw)?;
@@ -1162,6 +1193,7 @@ fn map_bot_profile_row(row: &Row<'_>) -> rusqlite::Result<Result<BotProfile, DbE
             response_style,
             voice_enabled: voice_enabled != 0,
             barge_in_enabled: barge_in_enabled != 0,
+            virtual_camera_avatar: virtual_camera_avatar.unwrap_or(1) != 0,
             voice_config,
             profile_revision: profile_revision.max(1) as u64,
             sandbox,
@@ -1366,15 +1398,27 @@ fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<Result<MeetingSummary, DbE
     let completed_work_json: String = row.get(7)?;
     let source = row.get(8)?;
     let model = row.get(9)?;
+    let chapters_json: Option<String> = row.get(10)?;
+    let decisions_detailed_json: Option<String> = row.get(11)?;
+    let notable_quotes_json: Option<String> = row.get(12)?;
 
     Ok((|| {
         let key_decisions: Vec<String> = serde_json::from_str(&decisions_json)?;
         let action_plan: Vec<ActionItem> = serde_json::from_str(&action_plan_json)?;
         let open_questions: Vec<String> = serde_json::from_str(&open_questions_json)?;
+        let chapters: Vec<SummaryChapter> =
+            serde_json::from_str(chapters_json.as_deref().unwrap_or("[]"))?;
+        let decisions_detailed: Vec<DecisionItem> =
+            serde_json::from_str(decisions_detailed_json.as_deref().unwrap_or("[]"))?;
+        let notable_quotes: Vec<SummaryQuote> =
+            serde_json::from_str(notable_quotes_json.as_deref().unwrap_or("[]"))?;
         Ok(MeetingSummary {
             key_decisions,
             action_plan,
             open_questions,
+            chapters,
+            decisions_detailed,
+            notable_quotes,
             generated_at: parse_ts(&generated_at_raw),
             meeting_id,
             executive_summary,
@@ -1614,5 +1658,81 @@ mod tests {
             .expect("audit");
         assert!(audit.id > 0);
         assert_eq!(db.list_audit(&AuditListFilter::default()).expect("list audit").len(), 1);
+    }
+
+    #[test]
+    fn migrates_v2_db_and_persists_virtual_camera_avatar_and_rich_summary_sections() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.conn.into_inner().unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 2;
+             DROP TABLE bot_profiles;
+             CREATE TABLE bot_profiles (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, mode TEXT NOT NULL,
+                display_name TEXT NOT NULL, instructions TEXT NOT NULL DEFAULT '',
+                response_style TEXT NOT NULL DEFAULT 'concise_dialogue',
+                voice_enabled INTEGER NOT NULL DEFAULT 1, barge_in_enabled INTEGER NOT NULL DEFAULT 1,
+                sandbox_json TEXT NOT NULL, llm_endpoint TEXT, tts_voice TEXT,
+                voice_config_json TEXT, profile_revision INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+             );
+             INSERT INTO bot_profiles VALUES (
+                'bot_legacy', 'legacy', 'hermes_connected', 'Legacy Bot', '',
+                'concise_dialogue', 1, 1, '{}', NULL, NULL, NULL, 1,
+                '2026-12-11T18:00:00Z', '2026-12-11T18:00:00Z'
+             );
+             DROP TABLE summaries;
+             CREATE TABLE summaries (
+                meeting_id TEXT PRIMARY KEY, executive_summary TEXT NOT NULL,
+                key_topics_json TEXT NOT NULL DEFAULT '[]',
+                completed_work_json TEXT NOT NULL DEFAULT '[]',
+                source TEXT, model TEXT,
+                key_decisions_json TEXT NOT NULL DEFAULT '[]',
+                action_plan_json TEXT NOT NULL DEFAULT '[]',
+                open_questions_json TEXT NOT NULL DEFAULT '[]',
+                generated_at TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1
+             );
+             INSERT INTO summaries VALUES (
+                'gm_v2', 'Legacy v2 summary', '[]', '[]', 'offline', NULL,
+                '[\"Keep v2\"]', '[]', '[]', '2026-12-11T18:00:00Z', 1
+             );",
+        )
+        .unwrap();
+
+        let db = Database::init_connection(conn).unwrap();
+        let mut legacy_bot = db.get_bot_profile("bot_legacy").unwrap().expect("legacy bot");
+        assert!(legacy_bot.virtual_camera_avatar);
+        legacy_bot.virtual_camera_avatar = false;
+        db.upsert_bot_profile(&legacy_bot).unwrap();
+        assert!(!db.get_bot_profile("bot_legacy").unwrap().unwrap().virtual_camera_avatar);
+
+        let mut legacy_sum = db.get_summary("gm_v2").unwrap().expect("legacy summary");
+        assert!(legacy_sum.chapters.is_empty());
+        assert!(legacy_sum.decisions_detailed.is_empty());
+        assert!(legacy_sum.notable_quotes.is_empty());
+        let legacy_json = serde_json::to_value(&legacy_sum).unwrap();
+        assert!(legacy_json.get("chapters").is_none());
+        assert!(legacy_json.get("decisions_detailed").is_none());
+        assert!(legacy_json.get("notable_quotes").is_none());
+
+        legacy_sum.chapters.push(SummaryChapter {
+            title: "Глава 1".into(),
+            summary: "Описание главы".into(),
+            start_ms: 14_000,
+            source_utterance_id: Some(7),
+        });
+        legacy_sum.decisions_detailed.push(DecisionItem {
+            text: "Keep v2".into(),
+            owner: Some("Никита".into()),
+            source_utterance_id: Some(8),
+        });
+        legacy_sum.notable_quotes.push(SummaryQuote {
+            speaker: "Никита".into(),
+            text: "Обратная совместимость обязательна.".into(),
+            start_ms: 21_500,
+            source_utterance_id: Some(9),
+        });
+        db.upsert_summary(&legacy_sum).unwrap();
+        assert_eq!(db.get_summary("gm_v2").unwrap(), Some(legacy_sum));
     }
 }

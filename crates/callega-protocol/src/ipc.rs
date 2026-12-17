@@ -109,6 +109,9 @@ pub enum WorkerCommand {
         /// Политика роли бота в комнате.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room_policy: Option<RoomPolicy>,
+        /// Виртуальный анимированный аватар камеры в звонке.
+        #[serde(default = "default_true")]
+        virtual_camera_avatar: bool,
     },
     /// Произнести реплику через WebAudio micBus (48 кГц).
     Say {
@@ -527,6 +530,7 @@ mod tests {
                 daemon_epoch: Some("ep_1".to_string()),
                 effective_voice: None,
                 room_policy: None,
+                virtual_camera_avatar: true,
             },
             WorkerCommand::Join {
                 session_id: "yt_s2".to_string(),
@@ -546,6 +550,7 @@ mod tests {
                 daemon_epoch: None,
                 effective_voice: None,
                 room_policy: None,
+                virtual_camera_avatar: false,
             },
             WorkerCommand::Say {
                 request_id: Some("req-1".to_string()),
@@ -719,6 +724,7 @@ mod tests {
                 save_participant_wavs,
                 duration_secs,
                 auto_reply,
+                virtual_camera_avatar,
                 ..
             } => {
                 assert_eq!(session_id, "gm_s3");
@@ -729,6 +735,7 @@ mod tests {
                 assert!(save_participant_wavs);
                 assert_eq!(duration_secs, None);
                 assert!(!auto_reply);
+                assert!(virtual_camera_avatar);
             }
             other => panic!("expected Join, got {other:?}"),
         }

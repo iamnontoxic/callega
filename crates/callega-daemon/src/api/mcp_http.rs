@@ -389,10 +389,11 @@ async fn exec_callega_join(
             || req.guest_name.is_some()
             || req.dialogue_prompt.is_some()
             || req.activation_override.is_some()
+            || req.virtual_camera_avatar.is_some()
         {
             return Err((
                 Some("binding_scope_denied"),
-                "scoped Hermes binding cannot override force, auto_reply, guest_name, use_saved_auth, or dialogue_prompt".to_string(),
+                "scoped Hermes binding cannot override force, auto_reply, guest_name, use_saved_auth, virtual_camera_avatar, or dialogue_prompt".to_string(),
             ));
         }
         req.bot_profile_id = Some(binding.callega_profile_id.clone());

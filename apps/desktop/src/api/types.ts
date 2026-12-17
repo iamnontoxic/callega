@@ -367,6 +367,7 @@ export interface BotFarmStatus {
   ended_at?: string | null;
   worker_pid?: number | null;
   agent_attribution?: AgentAttribution | null;
+  camera_avatar_active?: boolean;
 }
 
 export type BotMode = 'hermes_connected' | 'callega_built_in';
@@ -394,6 +395,7 @@ export interface BotProfile {
   tts_voice?: string | null;
   voice_config: VoiceModeConfig;
   profile_revision: number;
+  virtual_camera_avatar?: boolean;
 }
 
 export interface SandboxVerification {
@@ -420,6 +422,26 @@ export interface ActionItem {
   source_utterance_id?: number | null;
 }
 
+export interface SummaryChapter {
+  title: string;
+  summary?: string;
+  start_ms: number;
+  source_utterance_id?: number | null;
+}
+
+export interface DecisionItem {
+  text: string;
+  owner?: string | null;
+  source_utterance_id?: number | null;
+}
+
+export interface SummaryQuote {
+  speaker: string;
+  text: string;
+  start_ms: number;
+  source_utterance_id?: number | null;
+}
+
 export interface MeetingSummary {
   meeting_id: string;
   executive_summary: string;
@@ -428,6 +450,9 @@ export interface MeetingSummary {
   key_decisions: string[];
   action_plan: ActionItem[];
   open_questions: string[];
+  chapters?: SummaryChapter[];
+  decisions_detailed?: DecisionItem[];
+  notable_quotes?: SummaryQuote[];
   generated_at: string;
   source?: string | null;
   model?: string | null;
@@ -535,6 +560,8 @@ export interface AgentAuditEntry {
   latency_ms?: number | null;
   created_at: string;
 }
+
+export type AuditEntry = AgentAuditEntry;
 
 export type DaemonEventPayload =
   | {
@@ -662,6 +689,7 @@ export interface JoinMeetingRequest {
   force?: boolean;
   activation_override?: VoiceActivationMode;
   hermes_binding_id?: string;
+  virtual_camera_avatar?: boolean;
 }
 
 export interface DialogueControlRequest {

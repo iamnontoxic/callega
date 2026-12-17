@@ -399,6 +399,7 @@ class MeetingConfig(BaseModel):
     llm_model: str = ""
     llm_api_key: str = Field(default="", repr=False)
     lobby_timeout_sec: float = 300.0
+    virtual_camera_avatar: bool = True
     sandbox_policy: Optional[SandboxPolicy] = None
     service_config: Optional[ServiceConfig] = None
 
@@ -611,6 +612,7 @@ class BotStatus(BaseModel):
     screen_share_active: bool = False
     screen_presenter: Optional[str] = None
     mic_muted: bool = True
+    camera_avatar_active: bool = False
     auto_reply: bool = False
     dialogue_state: DialogueState = "idle"
     dialogue_standby: bool = False
@@ -677,6 +679,7 @@ class JoinCommand(BaseModel):
     daemon_epoch: Optional[str] = None
     effective_voice: Optional[EffectiveVoice] = None
     room_policy: Optional[RoomPolicy] = None
+    virtual_camera_avatar: bool = True
 
 
 class SayCommand(BaseModel):

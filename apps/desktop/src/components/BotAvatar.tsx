@@ -1,8 +1,9 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useId, useMemo, useSyncExternalStore, type CSSProperties } from 'react';
 import {
-  BOT_AVATAR_CHANGE_EVENT,
-  BOT_AVATAR_STORAGE_KEY,
+  getBotAvatarPrefsServerSnapshot,
+  getBotAvatarPrefsSnapshot,
   resolveBotAvatarSpec,
+  subscribeBotAvatarPrefs,
   type BotAvatarOverride,
   type BotAvatarPhase,
   type BotAvatarShape,
@@ -16,14 +17,19 @@ export interface BotAvatarProps {
   seed?: string;
   size?: number;
   phase?: BotAvatarPhase;
+  audioLevel?: number;
   showStatusDot?: boolean;
   framed?: boolean;
   className?: string;
   title?: string;
 }
 
+const WAVEFORM_TICKS = 12;
+
 function phaseDotColor(phase: BotAvatarPhase): string {
   switch (phase) {
+    case 'recording':
+      return 'var(--status-danger-dot)';
     case 'listening':
       return 'var(--status-live-dot)';
     case 'speaking':
@@ -35,6 +41,145 @@ function phaseDotColor(phase: BotAvatarPhase): string {
     default:
       return 'var(--text-muted)';
   }
+}
+
+function resolveEnergy(phase: BotAvatarPhase, audioLevel?: number): number {
+  if (typeof audioLevel === 'number' && Number.isFinite(audioLevel)) {
+    return Math.max(0, Math.min(1, audioLevel));
+  }
+  switch (phase) {
+    case 'speaking':
+      return 0.48;
+    case 'listening':
+      return 0.22;
+    case 'recording':
+      return 0.18;
+    case 'thinking':
+      return 0.28;
+    default:
+      return 0;
+  }
+}
+
+function renderPhaseAura(phase: BotAvatarPhase, energy: number, size: number, hash: number) {
+  if (phase === 'idle' || phase === 'error') return null;
+  const detailed = size >= 22;
+
+  if (phase === 'recording') {
+    return (
+      <g className="bot-avatar-aura-layer" aria-hidden="true">
+        <circle
+          cx={20}
+          cy={20}
+          r={18.2}
+          fill="none"
+          stroke="var(--status-danger-dot)"
+          strokeWidth={1.1}
+          strokeOpacity={0.42}
+          className="bot-avatar-recording-ring"
+        />
+        {detailed && (
+          <circle
+            cx={20}
+            cy={20}
+            r={16.6}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={0.75}
+            strokeOpacity={0.2}
+          />
+        )}
+      </g>
+    );
+  }
+
+  if (phase === 'thinking') {
+    return (
+      <g className="bot-avatar-aura-layer" aria-hidden="true">
+        <circle
+          cx={20}
+          cy={20}
+          r={18.2}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.0}
+          strokeOpacity={0.14}
+        />
+        <circle
+          cx={20}
+          cy={20}
+          r={18.2}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.55}
+          strokeOpacity={0.82}
+          strokeDasharray="22 92"
+          strokeLinecap="round"
+          className="bot-avatar-thinking-orbit"
+        />
+      </g>
+    );
+  }
+
+  if (phase === 'listening') {
+    return (
+      <g className="bot-avatar-aura-layer" aria-hidden="true">
+        <circle
+          cx={20}
+          cy={20}
+          r={18.1}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.05}
+          strokeOpacity={0.22 + energy * 0.34}
+          className="bot-avatar-aura-ring"
+        />
+      </g>
+    );
+  }
+
+  // Speaking: Pipecat CircularWaveform & LiveKit Aura inspired monochrome energy halo
+  const baseR = 16.8;
+  return (
+    <g className="bot-avatar-aura-layer" aria-hidden="true">
+      <circle
+        cx={20}
+        cy={20}
+        r={18.2}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={1.25}
+        strokeOpacity={0.28 + energy * 0.56}
+        className="bot-avatar-aura-ring"
+      />
+      {detailed && (
+        <g className="bot-avatar-energy-wave">
+          {Array.from({ length: WAVEFORM_TICKS }, (_, idx) => {
+            const angle = (idx * Math.PI * 2) / WAVEFORM_TICKS - Math.PI / 2;
+            const harmonic = 0.55 + 0.45 * Math.abs(Math.sin(idx * 1.7 + (hash % 7)));
+            const len = 1.2 + energy * 3.1 * harmonic;
+            const x1 = Number((20 + Math.cos(angle) * baseR).toFixed(2));
+            const y1 = Number((20 + Math.sin(angle) * baseR).toFixed(2));
+            const x2 = Number((20 + Math.cos(angle) * (baseR + len)).toFixed(2));
+            const y2 = Number((20 + Math.sin(angle) * (baseR + len)).toFixed(2));
+            return (
+              <line
+                key={idx}
+                x1={x1}
+                y1={y1}
+                x2={x2}
+                y2={y2}
+                stroke="currentColor"
+                strokeWidth={1.2}
+                strokeLinecap="round"
+                strokeOpacity={0.34 + energy * 0.54}
+              />
+            );
+          })}
+        </g>
+      )}
+    </g>
+  );
 }
 
 function renderArchetypeSvg(spec: ResolvedBotAvatarSpec, gradId: string) {
@@ -225,7 +370,7 @@ function renderArchetypeSvg(spec: ResolvedBotAvatarSpec, gradId: string) {
     }
 
     case 'halo': {
-      const tilt = 22 + (asymmetry * 7);
+      const tilt = 22 + asymmetry * 7;
       const accentAngle = ((rotationDeg + 45) * Math.PI) / 180;
       const satX = Number((20 + Math.cos(accentAngle) * 13.5).toFixed(1));
       const satY = Number((20 + Math.sin(accentAngle) * 6.5).toFixed(1));
@@ -268,28 +413,18 @@ export function BotAvatar({
   seed,
   size = 36,
   phase = 'idle',
+  audioLevel,
   showStatusDot = false,
   framed = false,
   className = '',
   title,
 }: BotAvatarProps) {
   const gradId = useId();
-  const [prefsVersion, setPrefsVersion] = useState(0);
-
-  useEffect(() => {
-    const onPrefsChange = () => setPrefsVersion((v) => v + 1);
-    const onStorage = (ev: StorageEvent) => {
-      if (ev.key === BOT_AVATAR_STORAGE_KEY) {
-        setPrefsVersion((v) => v + 1);
-      }
-    };
-    window.addEventListener(BOT_AVATAR_CHANGE_EVENT, onPrefsChange);
-    window.addEventListener('storage', onStorage);
-    return () => {
-      window.removeEventListener(BOT_AVATAR_CHANGE_EVENT, onPrefsChange);
-      window.removeEventListener('storage', onStorage);
-    };
-  }, []);
+  const prefsSnapshot = useSyncExternalStore(
+    subscribeBotAvatarPrefs,
+    getBotAvatarPrefsSnapshot,
+    getBotAvatarPrefsServerSnapshot,
+  );
 
   const explicitOverride: BotAvatarOverride | null = useMemo(() => {
     if (!shape && !seed) return null;
@@ -297,23 +432,28 @@ export function BotAvatar({
   }, [shape, seed]);
 
   const spec = useMemo(
-    () => resolveBotAvatarSpec(botId, name, explicitOverride),
-    // prefsVersion triggers recomputation when localStorage override changes
-    [botId, name, explicitOverride, prefsVersion],
+    () => resolveBotAvatarSpec(botId, name, explicitOverride, prefsSnapshot),
+    [botId, name, explicitOverride, prefsSnapshot],
   );
 
+  const energy = resolveEnergy(phase, audioLevel);
   const svgSize = framed ? Math.round(size * 0.68) : size;
   const dotSize = Math.max(7, Math.round(size * 0.22));
+
+  const rootStyle = {
+    width: size,
+    height: size,
+    color: 'var(--text-primary)',
+    '--bot-energy': energy.toFixed(3),
+  } as CSSProperties;
 
   return (
     <span
       className={`bot-avatar bot-avatar-phase-${phase} ${framed ? 'bot-avatar-framed' : ''} ${className}`.trim()}
-      style={{
-        width: size,
-        height: size,
-        color: 'var(--text-primary)',
-      }}
+      style={rootStyle}
       title={title}
+      role={title ? 'img' : undefined}
+      aria-label={title || undefined}
       aria-hidden={title ? undefined : true}
     >
       <svg
@@ -323,12 +463,15 @@ export function BotAvatar({
         fill="none"
         xmlns="http://www.w3.org/2000/svg"
         className="bot-avatar-svg"
+        aria-hidden="true"
       >
+        {renderPhaseAura(phase, energy, size, spec.hash)}
         {renderArchetypeSvg(spec, gradId)}
       </svg>
       {showStatusDot && (
         <span
           className="bot-avatar-dot"
+          aria-hidden="true"
           style={{
             width: dotSize,
             height: dotSize,

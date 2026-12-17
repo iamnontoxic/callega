@@ -14,6 +14,7 @@ from ..models import PlatformId
 class AdapterCapabilities:
     per_speaker_audio: bool = True
     driverless_mic: bool = True
+    driverless_camera_avatar: bool = False
     screen_share_capture: bool = True
     dom_captions_fallback: bool = False
     supports_saved_auth: bool = True
@@ -44,7 +45,13 @@ class PlatformAdapter(ABC):
         """Return Playwright ``chromium.launch`` options preserving headless WebAudio invariants."""
 
     @abstractmethod
-    def build_platform_webrtc_js(self, bot_guest_name: str) -> str:
+    def build_platform_webrtc_js(
+        self,
+        bot_guest_name: str,
+        *,
+        virtual_camera_avatar: bool = True,
+        bot_language: str = "ru",
+    ) -> str:
         """Return complete pre-navigation WebRTC init-script for this platform."""
 
     @abstractmethod
@@ -52,7 +59,14 @@ class PlatformAdapter(ABC):
         """Return platform-specific CSS selectors for screen-share presenter name extraction."""
 
     @abstractmethod
-    async def pre_join_and_admit(self, page: Any, *, guest_name: str, use_saved_auth: bool = False) -> dict[str, Any]:
+    async def pre_join_and_admit(
+        self,
+        page: Any,
+        *,
+        guest_name: str,
+        use_saved_auth: bool = False,
+        enable_camera: bool = False,
+    ) -> dict[str, Any]:
         """Navigate pre-join screens, mute A/V, fill guest name, and enter the call."""
 
     @abstractmethod
@@ -66,6 +80,10 @@ class PlatformAdapter(ABC):
     @abstractmethod
     async def set_mic_muted(self, page: Any, muted: bool) -> bool:
         """Mute or unmute the in-call microphone button cleanly."""
+
+    async def set_camera_enabled(self, page: Any, enabled: bool) -> bool:
+        """Enable or disable the in-call camera button cleanly (non-abstract default returns False)."""
+        return False
 
     @abstractmethod
     async def leave_call(self, page: Any) -> None:

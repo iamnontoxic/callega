@@ -129,11 +129,12 @@ pub async fn join_meeting(
             || req.guest_name.is_some()
             || req.dialogue_prompt.is_some()
             || req.activation_override.is_some()
+            || req.virtual_camera_avatar.is_some()
         {
             return Err(ApiError::new(
                 axum::http::StatusCode::FORBIDDEN,
                 "binding_scope_denied",
-                "scoped Hermes binding cannot override force, auto_reply, guest_name, use_saved_auth, or prompt",
+                "scoped Hermes binding cannot override force, auto_reply, guest_name, use_saved_auth, virtual_camera_avatar, or prompt",
             ));
         }
         req.bot_profile_id = Some(binding.callega_profile_id.clone());

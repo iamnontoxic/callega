@@ -1504,6 +1504,55 @@ async fn hermes_one_click_binding_lifecycle_runtime_handshake_and_scoped_mcp() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(call_denied["result"]["isError"], true);
 
+    // Scoped Hermes binding НЕ может переопределить virtual_camera_avatar ни через REST, ни через /mcp.
+    let (st, rest_cam_denied) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/meetings/join",
+        Some(json!({
+            "url": "https://meet.google.com/abc-defg-hij",
+            "virtual_camera_avatar": false
+        })),
+        &auth,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "rest_cam_denied: {rest_cam_denied}");
+    assert_eq!(rest_cam_denied["code"], "binding_scope_denied");
+    assert!(
+        rest_cam_denied["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("virtual_camera_avatar"),
+        "rest_cam_denied: {rest_cam_denied}"
+    );
+
+    let (st, mcp_cam_denied) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "callega_join",
+                "arguments": {
+                    "url": "https://meet.google.com/abc-defg-hij",
+                    "virtual_camera_avatar": false
+                }
+            }
+        })),
+        &auth,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "mcp_cam_denied: {mcp_cam_denied}");
+    assert_eq!(mcp_cam_denied["result"]["isError"], true);
+    assert!(
+        mcp_cam_denied["result"].to_string().contains("binding_scope_denied")
+            && mcp_cam_denied["result"].to_string().contains("virtual_camera_avatar"),
+        "mcp_cam_denied: {mcp_cam_denied}"
+    );
+
     // 5. DELETE /api/v1/hermes/bindings/{id} отзывает токен и удаляет запись из Hermes CLI
     let (st, revoked) = send_json(
         &app,

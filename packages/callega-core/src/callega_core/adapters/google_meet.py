@@ -93,6 +93,49 @@ _MEET_SET_MIC_JS = r"""
 }
 """
 
+_MEET_SET_CAMERA_JS = r"""
+(wantEnabled) => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const isDisabled = (el) => {
+    if (!el) return true;
+    if (el.disabled) return true;
+    if (el.getAttribute('aria-disabled') === 'true') return true;
+    return false;
+  };
+  const buttons = Array.from(document.querySelectorAll('button, [role="button"]'))
+    .filter((el) => isVisible(el) && !isDisabled(el));
+  const isOffBtn = (el) => {
+    const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+    const dm = el.getAttribute('data-is-muted');
+    return aria.includes('turn on camera')
+      || aria.includes('включить камеру')
+      || (dm === 'true' && (aria.includes('camera') || aria.includes('камер')));
+  };
+  const isOnBtn = (el) => {
+    const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+    const dm = el.getAttribute('data-is-muted');
+    return aria.includes('turn off camera')
+      || aria.includes('выключить камеру')
+      || (dm === 'false' && (aria.includes('camera') || aria.includes('камер')));
+  };
+  if (wantEnabled) {
+    if (buttons.find(isOnBtn)) return 'already_enabled';
+    const off = buttons.find(isOffBtn);
+    if (off) { off.click(); return 'clicked_enable'; }
+    return 'not_found_or_blocked';
+  } else {
+    if (buttons.find(isOffBtn)) return 'already_disabled';
+    const on = buttons.find(isOnBtn);
+    if (on) { on.click(); return 'clicked_disable'; }
+    return 'not_found_or_blocked';
+  }
+}
+"""
+
 
 async def _maybe_await(val: Any) -> Any:
     if hasattr(val, "__await__"):
@@ -119,6 +162,7 @@ class GoogleMeetAdapter(PlatformAdapter):
     capabilities: AdapterCapabilities = AdapterCapabilities(
         per_speaker_audio=True,
         driverless_mic=True,
+        driverless_camera_avatar=True,
         screen_share_capture=True,
         dom_captions_fallback=True,
         supports_saved_auth=True,
@@ -160,7 +204,13 @@ class GoogleMeetAdapter(PlatformAdapter):
             opts["user_data_dir"] = str(auth_profile_dir)
         return opts
 
-    def build_platform_webrtc_js(self, bot_guest_name: str) -> str:
+    def build_platform_webrtc_js(
+        self,
+        bot_guest_name: str,
+        *,
+        virtual_camera_avatar: bool = True,
+        bot_language: str = "ru",
+    ) -> str:
         return build_core_webrtc_js(
             bot_guest_name=bot_guest_name,
             platform_hook_js=_MEET_PLATFORM_HOOK_JS,
@@ -168,6 +218,8 @@ class GoogleMeetAdapter(PlatformAdapter):
             pooled_sfu_mode=False,
             frame_size=2048,
             silence_split_ms=700,
+            virtual_camera_avatar=virtual_camera_avatar,
+            bot_language=bot_language,
         )
 
     def screen_presenter_selectors(self) -> list[str]:
@@ -176,14 +228,29 @@ class GoogleMeetAdapter(PlatformAdapter):
     async def resolve_call_frame(self, page: Any) -> Any:
         return getattr(page, "main_frame", page)
 
-    async def _mute_prejoin_av(self, page: Any) -> None:
-        for pat in (r"Turn off camera|Выключить камеру", r"Turn off microphone|Выключить микрофон"):
+    async def _mute_prejoin_av(
+        self,
+        page: Any,
+        *,
+        enable_camera: bool = False,
+        try_enable_camera: bool = False,
+    ) -> bool:
+        pats: list[str] = [r"Turn off microphone|Выключить микрофон"]
+        if not enable_camera:
+            pats.insert(0, r"Turn off camera|Выключить камеру")
+        for pat in pats:
             try:
                 btn = await _first_visible(page.get_by_role("button", name=re.compile(pat, re.IGNORECASE)))
                 if btn is not None:
                     await _maybe_await(btn.click(timeout=2000))
             except Exception:
                 continue
+        if enable_camera and try_enable_camera:
+            try:
+                return bool(await self.set_camera_enabled(page, True))
+            except Exception:
+                return False
+        return False
 
     async def _find_join_here_too(self, page: Any) -> Any:
         for role in ("button", "menuitem"):
@@ -201,14 +268,23 @@ class GoogleMeetAdapter(PlatformAdapter):
         *,
         guest_name: str,
         use_saved_auth: bool = False,
+        enable_camera: bool = False,
         timeout_sec: float = 30.0,
     ) -> dict[str, Any]:
-        """Navigate Google Meet pre-join: mute A/V, 'Continue as guest', guest name, 'Join now'/'Ask to join',
+        """Navigate Google Meet pre-join: mute mic (and camera when enable_camera=False),
+        'Continue as guest', guest name, 'Join now'/'Ask to join',
         or 'Other ways to join' -> 'Join here too' (NEVER clicking 'Switch here')."""
         deadline = time.monotonic() + timeout_sec
         guest_continued = False
+        camera_toggled_once = False
         while True:
-            await self._mute_prejoin_av(page)
+            cam_enabled = await self._mute_prejoin_av(
+                page,
+                enable_camera=enable_camera,
+                try_enable_camera=enable_camera and not camera_toggled_once,
+            )
+            if enable_camera and cam_enabled:
+                camera_toggled_once = True
             if not guest_continued and not use_saved_auth:
                 try:
                     cont = await _first_visible(
@@ -239,7 +315,12 @@ class GoogleMeetAdapter(PlatformAdapter):
             # Same-account safety: NEVER click 'Switch here' -> always use 'Other ways to join' -> 'Join here too'
             join_here = await self._find_join_here_too(page)
             if join_here is not None:
-                await self._mute_prejoin_av(page)
+                if await self._mute_prejoin_av(
+                    page,
+                    enable_camera=enable_camera,
+                    try_enable_camera=enable_camera and not camera_toggled_once,
+                ):
+                    camera_toggled_once = True
                 await _maybe_await(join_here.click(timeout=3000))
                 return {"joined": True, "action": "join_here_too", "lobbyWaiting": False}
 
@@ -248,7 +329,12 @@ class GoogleMeetAdapter(PlatformAdapter):
             except Exception:
                 switch_btn = None
             if switch_btn is not None:
-                await self._mute_prejoin_av(page)
+                if await self._mute_prejoin_av(
+                    page,
+                    enable_camera=enable_camera,
+                    try_enable_camera=enable_camera and not camera_toggled_once,
+                ):
+                    camera_toggled_once = True
                 other_ways = await _first_visible(page.get_by_role("button", name="Other ways to join", exact=False))
                 if other_ways is not None:
                     await _maybe_await(other_ways.click(timeout=3000))
@@ -265,7 +351,12 @@ class GoogleMeetAdapter(PlatformAdapter):
                 try:
                     btn = await _first_visible(page.get_by_role("button", name=re.compile(pat, re.IGNORECASE)))
                     if btn is not None:
-                        await self._mute_prejoin_av(page)
+                        if await self._mute_prejoin_av(
+                            page,
+                            enable_camera=enable_camera,
+                            try_enable_camera=enable_camera and not camera_toggled_once,
+                        ):
+                            camera_toggled_once = True
                         await _maybe_await(btn.click(timeout=2500))
                         return {
                             "joined": label == "Join now",
@@ -325,6 +416,16 @@ class GoogleMeetAdapter(PlatformAdapter):
             try:
                 res = await _maybe_await(fr.evaluate(_MEET_SET_MIC_JS, bool(muted)))
                 if isinstance(res, str) and res != "not_found":
+                    return True
+            except Exception:
+                continue
+        return False
+
+    async def set_camera_enabled(self, page: Any, enabled: bool) -> bool:
+        for fr in iter_live_frames(page):
+            try:
+                res = await _maybe_await(fr.evaluate(_MEET_SET_CAMERA_JS, bool(enabled)))
+                if res in ("already_enabled", "clicked_enable", "already_disabled", "clicked_disable"):
                     return True
             except Exception:
                 continue

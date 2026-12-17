@@ -56,7 +56,7 @@ export function getRemoteAuthToken(): string | null {
   }
 }
 
-export function setRemoteAuthToken(token: string): void {
+function setRemoteAuthToken(token: string): void {
   try {
     const trimmed = token.trim();
     if (trimmed) {
@@ -67,11 +67,49 @@ export function setRemoteAuthToken(token: string): void {
   }
 }
 
-export function clearRemoteAuthToken(): void {
+function isPrivateOrCgnatIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(part)) return false;
+    const n = Number(part);
+    if (n < 0 || n > 255) return false;
+    nums.push(n);
+  }
+  const [a, b] = nums;
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 Tailscale CGNAT
+  return false;
+}
+
+function canonicalizeDaemonUrl(rawUrl: string): string | null {
   try {
-    localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    const path = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${path}`;
   } catch {
-    // ignore
+    return null;
+  }
+}
+
+function isTrustedDaemonOverrideUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
+    if (typeof window !== 'undefined' && parsed.origin === window.location.origin) return true;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host === '::1' || host === '[::1]') return true;
+    if (/^[a-z0-9-]+(\.[a-z0-9-]+)*\.(ts\.net|local)$/.test(host)) return true;
+    return isPrivateOrCgnatIpv4(host);
+  } catch {
+    return false;
   }
 }
 
@@ -85,15 +123,24 @@ export function consumeAuthParamsFromUrl(): void {
     const url = new URL(window.location.href);
     const token = url.searchParams.get('token');
     const daemon = url.searchParams.get('daemon');
+    const hasIncomingToken = Boolean(token && token.trim());
     let mutated = false;
-    if (token && token.trim()) {
-      setRemoteAuthToken(token.trim());
-      url.searchParams.delete('token');
+    if (daemon !== null) {
+      const normalized = canonicalizeDaemonUrl(daemon);
+      if (normalized && (hasIncomingToken || isTrustedDaemonOverrideUrl(normalized))) {
+        const prevEffectiveRaw = localStorage.getItem(DAEMON_URL_STORAGE_KEY) ?? getDaemonBaseUrl();
+        const prevEffective = canonicalizeDaemonUrl(prevEffectiveRaw) ?? prevEffectiveRaw.trim().replace(/\/+$/, '');
+        if (!hasIncomingToken && normalized !== prevEffective) {
+          localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+        }
+        localStorage.setItem(DAEMON_URL_STORAGE_KEY, normalized);
+      }
+      url.searchParams.delete('daemon');
       mutated = true;
     }
-    if (daemon && /^https?:\/\//i.test(daemon.trim())) {
-      localStorage.setItem(DAEMON_URL_STORAGE_KEY, daemon.trim().replace(/\/+$/, ''));
-      url.searchParams.delete('daemon');
+    if (hasIncomingToken && token) {
+      setRemoteAuthToken(token.trim());
+      url.searchParams.delete('token');
       mutated = true;
     }
     if (mutated) {
@@ -120,9 +167,24 @@ export function getDaemonBaseUrl(): string {
       // ignore
     }
     const isTauri = '__TAURI_INTERNALS__' in window;
+    if (isTauri || import.meta.env.DEV) {
+      return DEFAULT_DAEMON_URL;
+    }
     const loc = window.location;
-    if (!isTauri && loc.protocol.startsWith('http') && loc.port !== '1420' && loc.hostname !== '') {
-      return loc.origin.replace(/\/+$/, '');
+    if ((loc.protocol === 'http:' || loc.protocol === 'https:') && loc.hostname !== '') {
+      const host = loc.hostname.toLowerCase();
+      const isLoopback =
+        host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+      const servedByDaemon =
+        Boolean(
+          (window as unknown as { __CALLEGA_SERVED_BY_DAEMON__?: boolean })
+            .__CALLEGA_SERVED_BY_DAEMON__,
+        ) ||
+        (typeof document !== 'undefined' &&
+          document.querySelector('meta[name="callega-served-by-daemon"]') !== null);
+      if (!isLoopback || loc.port === '47821' || servedByDaemon) {
+        return loc.origin.replace(/\/+$/, '');
+      }
     }
   }
   return DEFAULT_DAEMON_URL;
@@ -181,6 +243,7 @@ export class CallegaClient {
   private async requestWithHeaders<T>(
     path: string,
     init: RequestInit = {},
+    timeoutMs = 20_000,
   ): Promise<{ data: T; headers: Headers }> {
     const headers = new Headers(init.headers);
     if (init.body && !headers.has('Content-Type')) {
@@ -193,7 +256,7 @@ export class CallegaClient {
     }
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 20_000);
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetch(`${this.baseUrl}${path}`, {
         ...init,
@@ -239,8 +302,8 @@ export class CallegaClient {
     }
   }
 
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const { data } = await this.requestWithHeaders<T>(path, init);
+  private async request<T>(path: string, init: RequestInit = {}, timeoutMs = 20_000): Promise<T> {
+    const { data } = await this.requestWithHeaders<T>(path, init, timeoutMs);
     return data;
   }
 
@@ -415,9 +478,13 @@ export class CallegaClient {
 
   generateSummary(meetingId: string): Promise<MeetingSummary> {
     const id = requireMeetingId(meetingId, 'generate_summary');
-    return this.request<MeetingSummary>(`/api/v1/meetings/${encodeURIComponent(id)}/summary`, {
-      method: 'POST',
-    });
+    return this.request<MeetingSummary>(
+      `/api/v1/meetings/${encodeURIComponent(id)}/summary`,
+      {
+        method: 'POST',
+      },
+      120_000,
+    );
   }
 
   searchTranscripts(
@@ -547,13 +614,17 @@ export class CallegaClient {
   }
 
   installLocalStt(req?: InstallLocalSttRequest): Promise<InstallProvisionStatus> {
-    return this.request('/api/v1/services/install-local-stt', {
-      method: 'POST',
-      body: JSON.stringify({
-        dry_run: req?.dry_run ?? false,
-        include_tts: req?.include_tts ?? true,
-      }),
-    });
+    return this.request(
+      '/api/v1/services/install-local-stt',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          dry_run: req?.dry_run ?? false,
+          include_tts: req?.include_tts ?? true,
+        }),
+      },
+      300_000,
+    );
   }
 
   getSttModels(): Promise<SttModelsCatalogResponse> {
@@ -568,10 +639,14 @@ export class CallegaClient {
   }
 
   downloadSttModel(modelId: string): Promise<SttModelsCatalogResponse> {
-    return this.request<SttModelsCatalogResponse>('/api/v1/services/stt/models/download', {
-      method: 'POST',
-      body: JSON.stringify({ model_id: modelId }),
-    });
+    return this.request<SttModelsCatalogResponse>(
+      '/api/v1/services/stt/models/download',
+      {
+        method: 'POST',
+        body: JSON.stringify({ model_id: modelId }),
+      },
+      300_000,
+    );
   }
 
   deleteSttModel(modelId: string): Promise<SttModelsCatalogResponse> {
@@ -683,20 +758,33 @@ export class CallegaEventStream {
     this.connect();
   }
 
+  private detachAndCloseSocket(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    const old = this.socket;
+    this.socket = null;
+    if (old) {
+      old.onopen = null;
+      old.onmessage = null;
+      old.onerror = null;
+      old.onclose = null;
+      try {
+        old.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+
   stop(): void {
     this.closed = true;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.pingTimer) {
-      clearInterval(this.pingTimer);
-      this.pingTimer = null;
-    }
-    if (this.socket) {
-      this.socket.close();
-      this.socket = null;
-    }
+    this.detachAndCloseSocket();
   }
 
   reconnectNow(): void {
@@ -704,10 +792,7 @@ export class CallegaEventStream {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.socket) {
-      this.socket.close();
-      this.socket = null;
-    }
+    this.detachAndCloseSocket();
     this.attempt = 0;
     if (!this.closed) {
       this.connect();
@@ -747,6 +832,9 @@ export class CallegaEventStream {
 
   private connect(): void {
     if (this.closed) return;
+    if (this.socket) {
+      this.detachAndCloseSocket();
+    }
     this.callbacks.onStateChange('connecting');
     const authToken = getRemoteAuthToken();
     const tokenParam = authToken ? `&token=${encodeURIComponent(authToken)}` : '';
@@ -762,17 +850,21 @@ export class CallegaEventStream {
     this.socket = ws;
 
     ws.onopen = () => {
-      if (this.closed) return;
+      if (this.closed || this.socket !== ws) return;
       this.attempt = 0;
       this.callbacks.onStateChange('connected');
+      if (this.pingTimer) {
+        clearInterval(this.pingTimer);
+      }
       this.pingTimer = setInterval(() => {
-        if (this.socket?.readyState === WebSocket.OPEN) {
-          this.socket.send(JSON.stringify({ cmd: 'ping' }));
+        if (this.socket === ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ cmd: 'ping' }));
         }
       }, 20_000);
     };
 
     ws.onmessage = (msg) => {
+      if (this.closed || this.socket !== ws) return;
       try {
         const parsed = JSON.parse(String(msg.data)) as Record<string, unknown>;
         if (parsed.type === 'pong') {
@@ -794,7 +886,8 @@ export class CallegaEventStream {
         }
         // События тоже могут нести daemon_epoch (опционально, по контракту).
         if (typeof parsed.daemon_epoch === 'string') {
-          this.applyDaemonEpoch(parsed.daemon_epoch);
+          const changed = this.applyDaemonEpoch(parsed.daemon_epoch);
+          if (changed) return;
         }
         if (typeof parsed.seq === 'number' && parsed.payload) {
           this.lastSeq = Math.max(this.lastSeq, parsed.seq);
@@ -806,10 +899,12 @@ export class CallegaEventStream {
     };
 
     ws.onerror = () => {
+      if (this.socket !== ws) return;
       // onclose обработает реконнект
     };
 
     ws.onclose = () => {
+      if (this.socket !== ws) return;
       if (this.pingTimer) {
         clearInterval(this.pingTimer);
         this.pingTimer = null;
@@ -824,6 +919,10 @@ export class CallegaEventStream {
 
   private scheduleReconnect(): void {
     if (this.closed) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.attempt += 1;
     const delayMs = Math.min(15_000, 1200 * Math.pow(1.6, Math.min(this.attempt - 1, 5)));
     this.reconnectTimer = setTimeout(() => {

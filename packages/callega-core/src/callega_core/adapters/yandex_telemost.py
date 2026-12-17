@@ -105,6 +105,42 @@ _TELEMOST_SET_MIC_JS = r"""
 }
 """
 
+_TELEMOST_SET_CAMERA_JS = r"""
+(wantEnabled) => {
+  const hasGlobalBar = !!document.querySelector('[data-testid="orb-global-bar"], [data-test-id="orb-global-bar"]');
+  const hasCallRoot = !!document.querySelector(
+    '[data-testid="call-content"], [data-test-id="call-content"], ' +
+    '[data-testid="join-call-screen"], [data-test-id="join-call-screen"], ' +
+    '[data-testid="enter-conference-button"], [data-test-id="enter-conference-button"], ' +
+    '.GoloomParticipantsRenderer'
+  );
+  if (hasGlobalBar && !hasCallRoot) return null;
+  const offRe = /Выключить камеру|Отключить камеру|Выключить видео|Turn off camera|Stop video/i;
+  const onRe = /Включить камеру|Включить видео|Turn on camera|Start video/i;
+  const btns = Array.from(document.querySelectorAll(
+    '[data-testid="turn-on-camera-button"], [data-testid="turn-off-camera-button"], ' +
+    '[data-test-id="turn-on-camera-button"], [data-test-id="turn-off-camera-button"], ' +
+    'button[aria-label*="камер" i], button[aria-label*="видео" i], button[aria-label*="camera" i]'
+  ));
+  for (const btn of btns) {
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+    const tid = (btn.getAttribute('data-testid') || btn.getAttribute('data-test-id') || '').trim();
+    const lbl = (btn.getAttribute('aria-label') || btn.getAttribute('title') || '').trim();
+    const isOff = onRe.test(lbl) || (!offRe.test(lbl) && tid === 'turn-on-camera-button');
+    const isOn = offRe.test(lbl) || (!onRe.test(lbl) && tid === 'turn-off-camera-button');
+    if (!isOff && !isOn) continue;
+    if (wantEnabled) {
+      if (isOn) return 'already_enabled';
+      btn.click(); return 'clicked_enable';
+    } else {
+      if (isOff) return 'already_disabled';
+      btn.click(); return 'clicked_disable';
+    }
+  }
+  return null;
+}
+"""
+
 _TELEMOST_LEAVE_JS = r"""
 (() => {
   const hasGlobalBar = !!document.querySelector('[data-testid="orb-global-bar"]');
@@ -306,6 +342,7 @@ class YandexTelemostAdapter(PlatformAdapter):
     capabilities: AdapterCapabilities = AdapterCapabilities(
         per_speaker_audio=True,
         driverless_mic=True,
+        driverless_camera_avatar=True,
         screen_share_capture=True,
         dom_captions_fallback=False,
         supports_saved_auth=True,
@@ -343,7 +380,13 @@ class YandexTelemostAdapter(PlatformAdapter):
             opts["user_data_dir"] = str(auth_profile_dir)
         return opts
 
-    def build_platform_webrtc_js(self, bot_guest_name: str) -> str:
+    def build_platform_webrtc_js(
+        self,
+        bot_guest_name: str,
+        *,
+        virtual_camera_avatar: bool = True,
+        bot_language: str = "ru",
+    ) -> str:
         return build_core_webrtc_js(
             bot_guest_name=bot_guest_name,
             platform_hook_js=_TELEMOST_PLATFORM_HOOK_JS,
@@ -351,6 +394,8 @@ class YandexTelemostAdapter(PlatformAdapter):
             pooled_sfu_mode=True,
             frame_size=1024,
             silence_split_ms=680,
+            virtual_camera_avatar=virtual_camera_avatar,
+            bot_language=bot_language,
         )
 
     def screen_presenter_selectors(self) -> list[str]:
@@ -383,10 +428,12 @@ class YandexTelemostAdapter(PlatformAdapter):
         *,
         guest_name: str,
         use_saved_auth: bool = False,
+        enable_camera: bool = False,
         timeout_sec: float = 45.0,
     ) -> dict[str, Any]:
         """Dismiss 'Продолжить в браузере' on wrapper frame, then join inside ``/private-join/`` iframe."""
         deadline = time.monotonic() + timeout_sec
+        camera_toggled_once = False
         while True:
             live_frames = iter_live_frames(page)
             call_fr = await self.resolve_call_frame(page)
@@ -404,7 +451,7 @@ class YandexTelemostAdapter(PlatformAdapter):
                         except Exception:
                             continue
 
-            # Fill guest name & mute camera/mic inside call frame
+            # Fill guest name & configure mic/camera inside call frame
             for sel in (
                 'input[data-testid="orb-textinput-input"], input[data-test-id="orb-textinput-input"]',
                 'input[placeholder*="имя" i]',
@@ -417,10 +464,10 @@ class YandexTelemostAdapter(PlatformAdapter):
                 except Exception:
                     continue
 
-            for css, pat in (
-                ('[data-testid="turn-off-camera-button"]', _MUTE_CAM_RE),
-                ('[data-testid="turn-off-mic-button"]', _MUTE_MIC_RE),
-            ):
+            av_toggles: list[tuple[str, re.Pattern[str]]] = [('[data-testid="turn-off-mic-button"]', _MUTE_MIC_RE)]
+            if not enable_camera:
+                av_toggles.insert(0, ('[data-testid="turn-off-camera-button"]', _MUTE_CAM_RE))
+            for css, pat in av_toggles:
                 try:
                     btn = await _first_visible(call_fr.locator(css))
                     if btn is not None:
@@ -429,6 +476,21 @@ class YandexTelemostAdapter(PlatformAdapter):
                             await _maybe_await(btn.click(timeout=2000))
                 except Exception:
                     continue
+
+            if enable_camera and not camera_toggled_once:
+                try:
+                    cam_on = await _first_visible(
+                        call_fr.locator('[data-testid="turn-on-camera-button"], [data-test-id="turn-on-camera-button"]')
+                    )
+                    if cam_on is not None:
+                        await _maybe_await(cam_on.click(timeout=2000))
+                        camera_toggled_once = True
+                    else:
+                        res = await _maybe_await(call_fr.evaluate(_TELEMOST_SET_CAMERA_JS, True))
+                        if res:
+                            camera_toggled_once = True
+                except Exception:
+                    pass
 
             # Click conference join button (NEVER matching bare 'Войти')
             try:
@@ -469,6 +531,14 @@ class YandexTelemostAdapter(PlatformAdapter):
         try:
             res = await _maybe_await(call_fr.evaluate(_TELEMOST_SET_MIC_JS, bool(muted)))
             return bool(res)
+        except Exception:
+            return False
+
+    async def set_camera_enabled(self, page: Any, enabled: bool) -> bool:
+        call_fr = await self.resolve_call_frame(page)
+        try:
+            res = await _maybe_await(call_fr.evaluate(_TELEMOST_SET_CAMERA_JS, bool(enabled)))
+            return res in ("already_enabled", "clicked_enable", "already_disabled", "clicked_disable")
         except Exception:
             return False
 
